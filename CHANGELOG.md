@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `open_document` sent language id `plaintext` for `.tsx`, `.jsx`, `.mts`, `.cts`, `.mjs` and `.cjs` files. They are now `typescriptreact`, `javascriptreact`, `typescript` (`.mts`, `.cts`) and `javascript` (`.mjs`, `.cjs`).
+
 ## [0.4.3]
 
 ### Security
