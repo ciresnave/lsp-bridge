@@ -5,7 +5,15 @@ All notable changes to the LSP Bridge project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.4] - 2026-12-14
+
+### Security
+
+- `serde_json` minimum raised to 1.0.157 (RUSTSEC-2026-0649, -0650, -0659). `Cargo.lock` updated to current versions, which also clears RUSTSEC-2026-0486 (`rustix`) and the yanked `serde` and `pin-project-lite` releases.
+
+### Fixed
+
+- `open_document` sent language id `plaintext` for `.tsx`, `.jsx`, `.mts`, `.cts`, `.mjs` and `.cjs` files. They are now `typescriptreact`, `javascriptreact`, `typescript` (`.mts`, `.cts`) and `javascript` (`.mjs`, `.cjs`).
 
 ## [0.4.3]
 

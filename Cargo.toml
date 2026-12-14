@@ -1,6 +1,6 @@
 [package]
 name = "lsp-bridge"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.89"
 description = "A comprehensive Rust library that provides a bridge between Language Server Protocol (LSP) servers and clients"
@@ -31,7 +31,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 tokio = { version = "1.0", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 lsp-types = "0.97"
 async-trait = "0.1"
 thiserror = "2.0"

@@ -695,8 +695,10 @@ impl LspBridge {
             match extension {
                 "rs" => "rust",
                 "py" => "python",
-                "js" => "javascript",
-                "ts" => "typescript",
+                "js" | "mjs" | "cjs" => "javascript",
+                "jsx" => "javascriptreact",
+                "ts" | "mts" | "cts" => "typescript",
+                "tsx" => "typescriptreact",
                 "json" => "json",
                 "yaml" | "yml" => "yaml",
                 "toml" => "toml",
@@ -868,6 +870,19 @@ mod tests {
         assert_eq!(bridge.detect_language_id("file:///test.rs"), "rust");
         assert_eq!(bridge.detect_language_id("file:///test.py"), "python");
         assert_eq!(bridge.detect_language_id("file:///test.js"), "javascript");
+        assert_eq!(bridge.detect_language_id("file:///test.ts"), "typescript");
+        assert_eq!(
+            bridge.detect_language_id("file:///test.tsx"),
+            "typescriptreact"
+        );
+        assert_eq!(
+            bridge.detect_language_id("file:///test.jsx"),
+            "javascriptreact"
+        );
+        assert_eq!(bridge.detect_language_id("file:///test.mts"), "typescript");
+        assert_eq!(bridge.detect_language_id("file:///test.cts"), "typescript");
+        assert_eq!(bridge.detect_language_id("file:///test.mjs"), "javascript");
+        assert_eq!(bridge.detect_language_id("file:///test.cjs"), "javascript");
         assert_eq!(
             bridge.detect_language_id("file:///test.unknown"),
             "plaintext"
