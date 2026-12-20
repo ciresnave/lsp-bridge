@@ -126,12 +126,12 @@ impl LspServer {
     /// Stop the LSP server.
     pub async fn stop(&mut self) -> Result<()> {
         info!("Stopping LSP server: {0}", self.id);
-        *self.state.write().await = ServerState::ShuttingDown;
 
-        // Send shutdown request
+        // Ask a ready server to shut down while it can still be asked, then mark it as stopping
         if let Err(e) = self.shutdown().await {
             warn!("Error during server shutdown: {0}", e);
         }
+        *self.state.write().await = ServerState::ShuttingDown;
 
         // Kill the process if it's still running
         if let Some(mut process) = self.process.write().await.take()
