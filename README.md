@@ -241,6 +241,27 @@ let config = LspServerConfig::new()
     .client_capabilities(capabilities);
 ```
 
+### Server Requests and Workspace Configuration
+
+The client answers every request a server sends, so a server never waits on a reply:
+
+- `workspace/configuration` gets one value per requested item, in order: the value set with `workspace_configuration(section, value)` for the item's `section`, or `null`.
+- `client/registerCapability`, `client/unregisterCapability`, `window/showMessageRequest` and `window/workDoneProgress/create` get a `null` result.
+- Any other server request gets error `-32601` (method not found).
+
+Some servers read their configuration from the project's workspace folder: pass the project root with `workspace_folder` (taplo returns `null` for every request without one).
+
+```rust
+use lsp_bridge::LspServerConfig;
+
+let config = LspServerConfig::new()
+    .command("taplo")
+    .args(["lsp", "stdio"])
+    .root_path("/path/to/project")
+    .workspace_folder("/path/to/project")
+    .workspace_configuration("evenBetterToml", serde_json::json!({ "formatter": { "alignEntries": true } }));
+```
+
 ## Supported LSP Features
 
 - ✅ **Text Document Synchronization** - Open, close, change notifications
