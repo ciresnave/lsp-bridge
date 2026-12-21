@@ -195,6 +195,18 @@ impl LspServerConfig {
         self
     }
 
+    /// Set the value the server receives for a `workspace/configuration` section.
+    ///
+    /// A section with no value is answered with `null`. Servers such as taplo read their configuration from
+    /// the project's workspace folder, so also pass the project root with [`workspace_folder`](Self::workspace_folder).
+    pub fn workspace_configuration<K, V>(self, section: K, value: V) -> Self
+    where
+        K: Into<String>,
+        V: Serialize,
+    {
+        self.setting(section, value)
+    }
+
     /// Set maximum restart attempts
     pub fn max_restart_attempts(mut self, attempts: u32) -> Self {
         self.max_restart_attempts = attempts;
