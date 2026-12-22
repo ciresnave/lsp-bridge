@@ -30,8 +30,9 @@ use tracing::{debug, error, info, warn};
 ///
 /// A language server may send requests to the client (for example `workspace/configuration`,
 /// which taplo sends right after initialization and waits for). Every such request is answered
-/// so that servers which block until they get their answer do not deadlock: unknown methods
-/// receive `MethodNotFound`, and `client/registerCapability` / `client/unregisterCapability`
+/// so that servers which block until they get their answer do not deadlock: acknowledgement-only
+/// requests (`window/workDoneProgress/create` and the refresh family) receive `null`, unknown
+/// methods receive `MethodNotFound`, and `client/registerCapability` / `client/unregisterCapability`
 /// are rejected because the bridge does not act on dynamically registered capabilities. Use
 /// [`LspProcess::with_workspace_configuration`] to provide real values for
 /// `workspace/configuration` requests.
@@ -149,6 +150,13 @@ impl LspProcess {
     /// answered from `workspace_configuration`: every requested item is resolved by its
     /// `section` and `scopeUri` — the value scoped to the item wins, otherwise the
     /// section's unscoped value, otherwise `null`.
+    ///
+    /// Note: providing values at the process level does not advertise the
+    /// `workspace.configuration` client capability — the process does not own the
+    /// `initialize` parameters. Servers that gate their `workspace/configuration` request on
+    /// that capability only ask when it is advertised; use
+    /// [`LspServer`](crate::server::LspServer)'s configuration builders (which advertise it)
+    /// or set the capability on the server config directly.
     ///
     /// # Arguments
     ///
@@ -765,6 +773,21 @@ impl LspProcess {
                 }
                 LspResponse::success(request.id.clone(), Value::Null)
             }
+            "window/workDoneProgress/create"
+            | "workspace/semanticTokens/refresh"
+            | "workspace/codeLens/refresh"
+            | "workspace/inlayHint/refresh"
+            | "workspace/diagnostic/refresh"
+            | "workspace/inlineValue/refresh" => {
+                // These requests only ask for an acknowledgement: the bridge emits
+                // no progress and has no providers to refresh, so `null` is the
+                // honest success answer — an error would surface in the server as a
+                // failed operation. The gating capabilities are not advertised by
+                // default, so well-behaved servers should not send these at all;
+                // for a _known_ method the default need not be an error.
+                debug!("Acknowledging server request: {}", request.method);
+                LspResponse::success(request.id.clone(), Value::Null)
+            }
             method => {
                 debug!("Unhandled server request: {method}");
                 LspResponse::error(
@@ -786,10 +809,21 @@ impl Drop for LspProcess {
         // its scheduler, and that is not available here (Drop can run while
         // unwinding or from an async context). `start_kill` sends the signal
         // synchronously, like tokio's own `kill_on_drop` does.
-        if self.is_running()
-            && let Some(child) = self.process.as_mut()
+        //
+        // The state is read directly instead of via `is_running`, which treats an
+        // errored `try_wait` as "not running": a process whose state cannot be
+        // read may still be alive, so the kill is attempted for it as well —
+        // sending the signal to a process that is already gone fails harmlessly.
+        let mut kill_confirmed = true;
+        if let Some(child) = self.process.as_mut()
+            && !matches!(child.try_wait(), Ok(Some(_)))
+            && let Err(e) = child.start_kill()
         {
-            let _ = child.start_kill();
+            // The signal may not have landed: the reaper bounds its wait and
+            // reports the outcome instead of polling forever for an exit that
+            // may never come.
+            warn!("Could not kill the LSP server process on drop: {e}");
+            kill_confirmed = false;
         }
 
         // Hand the child to a reaper thread so its exit status is collected even
@@ -803,7 +837,9 @@ impl Drop for LspProcess {
             if child.try_wait().ok().flatten().is_none() {
                 let _ = std::thread::Builder::new()
                     .name("lsp-process-reaper".to_string())
-                    .spawn(move || reap_killed_child(child));
+                    .spawn(move || {
+                        reap_killed_child(child, kill_confirmed, UNCONFIRMED_KILL_GRACE)
+                    });
                 // If the thread could not be spawned, the closure (and with it
                 // the child) is dropped, falling back to tokio's orphan queue.
             }
@@ -811,20 +847,42 @@ impl Drop for LspProcess {
     }
 }
 
+/// How long the reaper waits for a child whose kill could not be confirmed
+/// before giving up: long enough for the server to exit on its own, short
+/// enough that a failed `start_kill` cannot leak the reaper thread.
+const UNCONFIRMED_KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Collect the exit status of a child that has been killed, so it cannot linger
 /// as a zombie.
 ///
 /// Runs on a detached thread spawned by `LspProcess`'s `Drop`: the kill signal
 /// has already been sent, and [`Child::try_wait`] is synchronous and needs no
 /// runtime, so this works even while the spawning runtime is shutting down.
-fn reap_killed_child(mut child: Child) {
+///
+/// `kill_confirmed` records whether the kill signal was delivered. SIGKILL
+/// cannot be caught or ignored, so a confirmed kill ends the loop as soon as
+/// the process is gone. Without confirmation the child may never exit, so the
+/// wait is bounded by `grace`: the loop then ends with an error instead of
+/// leaking the thread.
+fn reap_killed_child(mut child: Child, kill_confirmed: bool, grace: std::time::Duration) {
+    let deadline = std::time::Instant::now() + grace;
     loop {
         match child.try_wait() {
             // Reaped, or nobody can reap it anymore: stop polling.
             Ok(Some(_)) | Err(_) => break,
-            // Not exited yet. SIGKILL cannot be caught or ignored, so the
-            // process is gone shortly and this loop terminates.
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            // Not exited yet. A delivered SIGKILL cannot be caught or ignored,
+            // so with a confirmed kill this loop ends with the process.
+            Ok(None) if kill_confirmed => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    error!(
+                        "LSP server process did not exit within {grace:?} and its kill could \
+                         not be confirmed; giving up on reaping it"
+                    );
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 }
@@ -1053,6 +1111,43 @@ mod tests {
         assert_eq!(response.result, Some(Value::Null));
     }
 
+    #[tokio::test]
+    async fn ack_only_server_requests_are_answered_with_null() {
+        // These requests only ask for an acknowledgement (a progress token, a
+        // provider refresh): the bridge has nothing to do, and `null` is the honest
+        // success answer — an error would surface in the server as a failed
+        // operation. Unknown methods still get `MethodNotFound` (see
+        // `unknown_server_request_is_answered_with_method_not_found`).
+        for method in [
+            "window/workDoneProgress/create",
+            "workspace/semanticTokens/refresh",
+            "workspace/codeLens/refresh",
+            "workspace/inlayHint/refresh",
+            "workspace/diagnostic/refresh",
+            "workspace/inlineValue/refresh",
+        ] {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": method,
+            })
+            .to_string();
+
+            let response = response_to_request(&body, WorkspaceConfiguration::default()).await;
+
+            assert_eq!(response.id, RequestId::Number(11), "{method}");
+            assert_eq!(
+                response.result,
+                Some(Value::Null),
+                "{method} must be acknowledged with null"
+            );
+            assert!(
+                response.error.is_none(),
+                "{method} must not be answered with an error"
+            );
+        }
+    }
+
     /// The zombie scenario: the process is dropped when no tokio runtime is left
     /// to drive anything, so tokio's orphan queue would never be drained and
     /// nothing else would reap the killed child.
@@ -1159,6 +1254,107 @@ mod tests {
                     Some(other) => {
                         panic!("the child process is still in the process table (state {other})")
                     }
+                }
+            }
+        }
+    }
+
+    /// An unconfirmed kill must not stop the reaper from doing its job: when the
+    /// child exits on its own, the reaper reaps it and returns well within the
+    /// grace period instead of waiting it out.
+    #[tokio::test]
+    async fn reaper_returns_when_an_unconfirmed_child_exits() {
+        let mut command = tokio::process::Command::new("node");
+        command
+            .arg("-e")
+            .arg("setTimeout(() => {}, 300)")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("the spawned child has a pid");
+
+        // Generous grace: the child exits on its own far within it, so the
+        // reaper must return by reaping the child, not by giving up.
+        let started = std::time::Instant::now();
+        reap_killed_child(child, false, std::time::Duration::from_secs(10));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the reaper did not return on the child's exit ({elapsed:?})"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            // Reaped, not merely stopped: the exit status was collected, so the
+            // pid must be gone from the process table (no zombie).
+            assert!(
+                std::fs::metadata(format!("/proc/{pid}")).is_err(),
+                "the exited child was not reaped (still in the process table)"
+            );
+        }
+    }
+
+    /// A failed `start_kill` must not leak the reaper thread: when the kill could
+    /// not be confirmed and the child never exits, the wait is bounded — the loop
+    /// ends after the grace instead of polling `Ok(None)` forever.
+    #[tokio::test]
+    async fn reaper_gives_up_on_an_unconfirmed_child_that_stays_alive() {
+        let mut command = tokio::process::Command::new("node");
+        command
+            .arg("-e")
+            .arg("setTimeout(() => {}, 60000)") // stays alive far beyond the grace below
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            // The reaper gives up without reaping; tokio's kill-on-drop then
+            // ends the abandoned child when the reaper drops it, so the test
+            // leaves no stray running process behind.
+            .kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("the spawned child has a pid");
+
+        let grace = std::time::Duration::from_millis(150);
+        let started = std::time::Instant::now();
+        // Synchronous on this thread: with an unbounded loop this would poll
+        // until the child exited (~60s) instead of ending with the grace.
+        reap_killed_child(child, false, grace);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < grace + std::time::Duration::from_secs(5),
+            "the reaper kept polling an unconfirmed, still-alive child for {elapsed:?} \
+             instead of giving up after the grace"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            // The abandoned child must not be left running: the reaper dropped
+            // it, so kill-on-drop ended it — either reaped outright (gone from
+            // the process table) or dead and awaiting reaping (state `Z`).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        // "<pid> (<comm>) <state> ..."; comm may contain spaces and
+                        // parentheses, so split after the last ')'.
+                        stat.rsplit(')').next().map(|rest| {
+                            rest.trim()
+                                .chars()
+                                .next()
+                                .expect("the state character is present")
+                        })
+                    });
+                match state {
+                    None => break,      // gone: killed and reaped
+                    Some('Z') => break, // dead, awaiting reaping: no longer running
+                    Some(_) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Some(other) => panic!(
+                        "the abandoned child is still running (state {other}): \
+                         kill-on-drop did not end it"
+                    ),
                 }
             }
         }
