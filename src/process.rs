@@ -1,12 +1,12 @@
 //! LSP server process management and communication.
 
+use crate::config::WorkspaceConfiguration;
 use crate::error::{LspError, Result};
 use crate::protocol::{
     LspMessage, LspRequest, LspResponse, LspResponseError, RequestId, error_codes,
 };
 use dashmap::DashMap;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -30,8 +30,9 @@ use tracing::{debug, error, info, warn};
 ///
 /// A language server may send requests to the client (for example `workspace/configuration`,
 /// which taplo sends right after initialization and waits for). Every such request is answered
-/// so that servers which block until they get their answer do not deadlock: known methods
-/// receive a default result, unknown ones receive `MethodNotFound`. Use
+/// so that servers which block until they get their answer do not deadlock: unknown methods
+/// receive `MethodNotFound`, and `client/registerCapability` / `client/unregisterCapability`
+/// are rejected because the bridge does not act on dynamically registered capabilities. Use
 /// [`LspProcess::with_workspace_configuration`] to provide real values for
 /// `workspace/configuration` requests.
 ///
@@ -70,8 +71,9 @@ use tracing::{debug, error, info, warn};
 /// }
 /// ```
 pub struct LspProcess {
-    /// The server process
-    process: Child,
+    /// The server process. Taken by `Drop` so a reaper thread can own it and
+    /// collect its exit status.
+    process: Option<Child>,
     /// Channel for sending messages to the server
     message_tx: mpsc::UnboundedSender<LspMessage>,
     /// Task handles for cleanup
@@ -132,23 +134,28 @@ impl LspProcess {
         pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
         server_id: String,
     ) -> Result<Self> {
-        Self::with_workspace_configuration(process, pending_requests, server_id, HashMap::new())
+        Self::with_workspace_configuration(
+            process,
+            pending_requests,
+            server_id,
+            WorkspaceConfiguration::default(),
+        )
     }
 
     /// Creates a new LSP process from a spawned child process, with values to answer
     /// `workspace/configuration` requests.
     ///
     /// Behaves like [`LspProcess::new`], except that `workspace/configuration` requests are
-    /// answered with the configured value for each requested item's `section`; items whose
-    /// section is not configured are answered with `null`.
+    /// answered from `workspace_configuration`: every requested item is resolved by its
+    /// `section` and `scopeUri` — the value scoped to the item wins, otherwise the
+    /// section's unscoped value, otherwise `null`.
     ///
     /// # Arguments
     ///
     /// * `process` - The spawned child process for the LSP server
     /// * `pending_requests` - A thread-safe map to track pending requests and their response channels
     /// * `server_id` - A unique identifier for the server, used in logs and error messages
-    /// * `workspace_configuration` - Values to answer `workspace/configuration` requests with,
-    ///   keyed by configuration section
+    /// * `workspace_configuration` - Values to answer `workspace/configuration` requests with
     ///
     /// # Returns
     ///
@@ -163,9 +170,9 @@ impl LspProcess {
     /// # Examples
     ///
     /// ```no_run
+    /// use lsp_bridge::config::WorkspaceConfiguration;
     /// use lsp_bridge::process::LspProcess;
     /// use dashmap::DashMap;
-    /// use std::collections::HashMap;
     /// use std::sync::Arc;
     /// use tokio::process::Command;
     ///
@@ -176,8 +183,8 @@ impl LspProcess {
     ///     .stdout(std::process::Stdio::piped())
     ///     .spawn()?;
     ///
-    /// let mut workspace_configuration = HashMap::new();
-    /// workspace_configuration.insert("taplo".to_string(), serde_json::json!({}));
+    /// let mut workspace_configuration = WorkspaceConfiguration::default();
+    /// workspace_configuration.insert("taplo", serde_json::json!({}));
     ///
     /// let _process = LspProcess::with_workspace_configuration(
     ///     child,
@@ -192,7 +199,7 @@ impl LspProcess {
         mut process: Child,
         pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
         server_id: String,
-        workspace_configuration: HashMap<String, serde_json::Value>,
+        workspace_configuration: WorkspaceConfiguration,
     ) -> Result<Self> {
         let stdin = process
             .stdin
@@ -219,7 +226,7 @@ impl LspProcess {
         let handles = vec![writer_handle, reader_handle];
 
         Ok(Self {
-            process,
+            process: Some(process),
             message_tx,
             _handles: handles,
         })
@@ -305,7 +312,12 @@ impl LspProcess {
     /// # }
     /// ```
     pub async fn kill(&mut self) -> Result<()> {
-        self.process
+        let child = self
+            .process
+            .as_mut()
+            .ok_or_else(|| LspError::communication("Process handle is no longer available"))?;
+
+        child
             .kill()
             .await
             .map_err(|e| LspError::communication(format!("Failed to kill process: {e}")).into())
@@ -338,7 +350,12 @@ impl LspProcess {
     /// # }
     /// ```
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus> {
-        self.process
+        let child = self
+            .process
+            .as_mut()
+            .ok_or_else(|| LspError::communication("Process handle is no longer available"))?;
+
+        child
             .wait()
             .await
             .map_err(|e| LspError::communication(format!("Failed to wait for process: {e}")).into())
@@ -346,10 +363,13 @@ impl LspProcess {
 
     /// Check if the process is still running.
     pub fn is_running(&mut self) -> bool {
-        match self.process.try_wait() {
-            Ok(None) => true,     // Still running
-            Ok(Some(_)) => false, // Exited
-            Err(_) => false,      // Error, assume not running
+        match self.process.as_mut() {
+            Some(child) => match child.try_wait() {
+                Ok(None) => true,     // Still running
+                Ok(Some(_)) => false, // Exited
+                Err(_) => false,      // Error, assume not running
+            },
+            None => false,
         }
     }
 
@@ -379,7 +399,7 @@ impl LspProcess {
         pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
         server_id: String,
         outgoing: mpsc::UnboundedSender<LspMessage>,
-        workspace_configuration: HashMap<String, Value>,
+        workspace_configuration: WorkspaceConfiguration,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -501,7 +521,7 @@ impl LspProcess {
         content: &str,
         pending_requests: &DashMap<RequestId, oneshot::Sender<Result<Value>>>,
         outgoing: &mpsc::UnboundedSender<LspMessage>,
-        workspace_configuration: &HashMap<String, Value>,
+        workspace_configuration: &WorkspaceConfiguration,
     ) -> Result<()> {
         let message: LspMessage = serde_json::from_str(content)
             .map_err(|e| LspError::protocol(format!("Failed to parse LSP message: {e}")))?;
@@ -619,10 +639,11 @@ impl LspProcess {
     /// Build the response to a request that the server sent to the client.
     ///
     /// JSON-RPC requires every request to be answered, so this always produces a response:
-    /// known methods get a default result, unknown methods get `MethodNotFound`.
+    /// known methods get a default result, unsupported ones get an error, and unknown
+    /// methods get `MethodNotFound`.
     fn server_request_response(
         request: &LspRequest,
-        workspace_configuration: &HashMap<String, Value>,
+        workspace_configuration: &WorkspaceConfiguration,
     ) -> LspResponse {
         match request.method.as_str() {
             "workspace/configuration" => {
@@ -634,13 +655,20 @@ impl LspProcess {
 
                 match config_params {
                     Some(config_params) => {
+                        // Resolve every item by its section and scope URI: the same section
+                        // can be requested for several scopes that need different values.
                         let values: Vec<Value> = config_params
                             .items
                             .iter()
                             .map(|item| {
                                 item.section
                                     .as_deref()
-                                    .and_then(|section| workspace_configuration.get(section))
+                                    .and_then(|section| {
+                                        workspace_configuration.get(
+                                            section,
+                                            item.scope_uri.as_ref().map(|uri| uri.as_str()),
+                                        )
+                                    })
                                     .cloned()
                                     .unwrap_or(Value::Null)
                             })
@@ -664,22 +692,63 @@ impl LspProcess {
                     }
                 }
             }
-            "client/registerCapability" | "client/unregisterCapability" => {
-                // Dynamic capability registration: log what the server asked for, then accept
-                // it. The bridge does not act on registrations, but the server must still get
-                // its answer.
-                if let Some(params) = request.params.as_ref()
-                    && let Ok(reg_params) =
-                        serde_json::from_value::<lsp_types::RegistrationParams>(params.clone())
-                {
-                    for registration in &reg_params.registrations {
-                        debug!(
-                            "Registration request: id={}, method={}, options={:?}",
-                            registration.id, registration.method, registration.register_options
+            "client/registerCapability" => {
+                // The bridge does not act on dynamically registered client capabilities:
+                // acknowledging the request would tell the server that the capability is
+                // active while the bridge cannot deliver the corresponding behavior (for
+                // example watched-file notifications), so the server would silently miss
+                // events it relies on. Reject the request instead.
+                match request.params.as_ref().and_then(|params| {
+                    serde_json::from_value::<lsp_types::RegistrationParams>(params.clone()).ok()
+                }) {
+                    Some(reg_params) => {
+                        let methods: Vec<&str> = reg_params
+                            .registrations
+                            .iter()
+                            .map(|registration| registration.method.as_str())
+                            .collect();
+                        warn!(
+                            "Server requested dynamic registration of {}, which the bridge does not support",
+                            methods.join(", ")
                         );
+                        LspResponse::error(
+                            request.id.clone(),
+                            LspResponseError::new(
+                                error_codes::METHOD_NOT_FOUND,
+                                format!(
+                                    "Client does not support dynamic registration of: {}",
+                                    methods.join(", ")
+                                ),
+                            ),
+                        )
+                    }
+                    None => {
+                        warn!(
+                            "Unparsable client/registerCapability params; answering with an error"
+                        );
+                        LspResponse::error(
+                            request.id.clone(),
+                            LspResponseError::new(
+                                error_codes::INVALID_PARAMS,
+                                "Failed to parse registration params",
+                            ),
+                        )
                     }
                 }
-                LspResponse::success(request.id.clone(), Value::Null)
+            }
+            "client/unregisterCapability" => {
+                // Nothing was ever dynamically registered through this bridge (registrations
+                // are rejected), so there is nothing to unregister.
+                warn!(
+                    "Server requested client/unregisterCapability, which the bridge does not support"
+                );
+                LspResponse::error(
+                    request.id.clone(),
+                    LspResponseError::new(
+                        error_codes::METHOD_NOT_FOUND,
+                        "Client does not support dynamic capability registration",
+                    ),
+                )
             }
             "window/showMessageRequest" => {
                 // There is no UI to ask the user, so no action is selected (null).
@@ -716,10 +785,46 @@ impl Drop for LspProcess {
         // status: `kill` awaits it, which needs a runtime that is actively driving
         // its scheduler, and that is not available here (Drop can run while
         // unwinding or from an async context). `start_kill` sends the signal
-        // synchronously, like tokio's own `kill_on_drop` does; an unreaped exit
-        // status is reclaimed when this process exits.
-        if self.is_running() {
-            let _ = self.process.start_kill();
+        // synchronously, like tokio's own `kill_on_drop` does.
+        if self.is_running()
+            && let Some(child) = self.process.as_mut()
+        {
+            let _ = child.start_kill();
+        }
+
+        // Hand the child to a reaper thread so its exit status is collected even
+        // when no runtime is left to drive it. Dropping the handle right after
+        // `start_kill` would leave the reaping to tokio's orphan queue, which is
+        // only drained while a runtime is actively running; repeated drops would
+        // then consume process-table entries (zombies) until this process exits.
+        if let Some(mut child) = self.process.take() {
+            // Already reaped (for example by `kill` or `wait`): dropping the
+            // handle is clean, no reaper is needed.
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = std::thread::Builder::new()
+                    .name("lsp-process-reaper".to_string())
+                    .spawn(move || reap_killed_child(child));
+                // If the thread could not be spawned, the closure (and with it
+                // the child) is dropped, falling back to tokio's orphan queue.
+            }
+        }
+    }
+}
+
+/// Collect the exit status of a child that has been killed, so it cannot linger
+/// as a zombie.
+///
+/// Runs on a detached thread spawned by `LspProcess`'s `Drop`: the kill signal
+/// has already been sent, and [`Child::try_wait`] is synchronous and needs no
+/// runtime, so this works even while the spawning runtime is shutting down.
+fn reap_killed_child(mut child: Child) {
+    loop {
+        match child.try_wait() {
+            // Reaped, or nobody can reap it anymore: stop polling.
+            Ok(Some(_)) | Err(_) => break,
+            // Not exited yet. SIGKILL cannot be caught or ignored, so the
+            // process is gone shortly and this loop terminates.
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
         }
     }
 }
@@ -735,9 +840,14 @@ mod tests {
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"boom"}}}}"#);
         let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
-        LspProcess::handle_incoming_message(&body, &pending, &outgoing_tx, &HashMap::new())
-            .await
-            .unwrap();
+        LspProcess::handle_incoming_message(
+            &body,
+            &pending,
+            &outgoing_tx,
+            &WorkspaceConfiguration::default(),
+        )
+        .await
+        .unwrap();
         match rx.await.unwrap().unwrap_err() {
             crate::error::LspBridgeError::Lsp(e) => e,
             other => panic!("expected LspError, got {other:?}"),
@@ -767,7 +877,7 @@ mod tests {
     /// Feed a raw message into the handler and return the response it sent back to the server.
     async fn response_to_request(
         body: &str,
-        workspace_configuration: HashMap<String, Value>,
+        workspace_configuration: WorkspaceConfiguration,
     ) -> LspResponse {
         let pending = DashMap::new();
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
@@ -792,7 +902,7 @@ mod tests {
         })
         .to_string();
 
-        let response = response_to_request(&body, HashMap::new()).await;
+        let response = response_to_request(&body, WorkspaceConfiguration::default()).await;
 
         assert_eq!(response.id, RequestId::Number(42));
         assert!(response.error.is_none());
@@ -804,9 +914,9 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_configuration_request_uses_configured_values() {
-        let mut workspace_configuration = HashMap::new();
+        let mut workspace_configuration = WorkspaceConfiguration::default();
         workspace_configuration.insert(
-            "taplo".to_string(),
+            "taplo",
             serde_json::json!({ "format": { "entry": "auto" } }),
         );
 
@@ -830,6 +940,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_configuration_scoped_values_are_resolved_per_scope() {
+        // The same section requested for two different scopes: each scope must get
+        // its own value, and a scope without a configured value falls back to the
+        // unscoped one.
+        let mut workspace_configuration = WorkspaceConfiguration::default();
+        workspace_configuration.insert("taplo", serde_json::json!({ "scope": "default" }));
+        workspace_configuration.insert_scoped(
+            "taplo",
+            "file:///workspace/important",
+            serde_json::json!({ "scope": "important" }),
+        );
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "workspace/configuration",
+            "params": { "items": [
+                { "section": "taplo", "scopeUri": "file:///workspace/important" },
+                { "section": "taplo", "scopeUri": "file:///workspace/other" },
+                { "section": "taplo" },
+            ] },
+        })
+        .to_string();
+
+        let response = response_to_request(&body, workspace_configuration).await;
+
+        assert_eq!(
+            response.result,
+            Some(Value::Array(vec![
+                serde_json::json!({ "scope": "important" }),
+                serde_json::json!({ "scope": "default" }),
+                serde_json::json!({ "scope": "default" }),
+            ]))
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_server_request_is_answered_with_method_not_found() {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -838,7 +985,7 @@ mod tests {
         })
         .to_string();
 
-        let response = response_to_request(&body, HashMap::new()).await;
+        let response = response_to_request(&body, WorkspaceConfiguration::default()).await;
 
         assert_eq!(response.id, RequestId::Number(7));
         assert!(response.result.is_none());
@@ -847,7 +994,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_capability_request_is_accepted() {
+    async fn register_capability_request_is_rejected() {
+        // Acknowledging a registration would tell the server the capability is
+        // active while the bridge cannot deliver the corresponding events, so
+        // the request must be rejected instead.
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -856,10 +1006,35 @@ mod tests {
         })
         .to_string();
 
-        let response = response_to_request(&body, HashMap::new()).await;
+        let response = response_to_request(&body, WorkspaceConfiguration::default()).await;
 
         assert_eq!(response.id, RequestId::Number(3));
-        assert_eq!(response.result, Some(Value::Null));
+        assert!(response.result.is_none());
+        let error = response.error.expect("error response");
+        assert_eq!(error.code, error_codes::METHOD_NOT_FOUND);
+        assert!(
+            error.message.contains("workspace/didChangeWatchedFiles"),
+            "the error names the requested capability: {}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn unregister_capability_request_is_rejected() {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "client/unregisterCapability",
+            "params": { "unregistrations": [{ "id": "watcher", "method": "workspace/didChangeWatchedFiles" }] },
+        })
+        .to_string();
+
+        let response = response_to_request(&body, WorkspaceConfiguration::default()).await;
+
+        assert_eq!(response.id, RequestId::Number(4));
+        assert!(response.result.is_none());
+        let error = response.error.expect("error response");
+        assert_eq!(error.code, error_codes::METHOD_NOT_FOUND);
     }
 
     #[tokio::test]
@@ -872,10 +1047,57 @@ mod tests {
         })
         .to_string();
 
-        let response = response_to_request(&body, HashMap::new()).await;
+        let response = response_to_request(&body, WorkspaceConfiguration::default()).await;
 
         assert_eq!(response.id, RequestId::Number(5));
         assert_eq!(response.result, Some(Value::Null));
+    }
+
+    /// The zombie scenario: the process is dropped when no tokio runtime is left
+    /// to drive anything, so tokio's orphan queue would never be drained and
+    /// nothing else would reap the killed child.
+    #[test]
+    fn dropping_a_process_reaps_it_when_no_runtime_is_left() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let (pid, process) = rt.block_on(async {
+            let mut command = tokio::process::Command::new("node");
+            command
+                .arg("-e")
+                .arg("setTimeout(() => {}, 60000)")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            let child = command.spawn().unwrap();
+            let pid = child.id().expect("the spawned child has a pid");
+            let process =
+                LspProcess::new(child, Arc::new(DashMap::new()), "reap-test".to_string()).unwrap();
+            (pid, process)
+        });
+
+        // No runtime may be left driving anything when the process is dropped;
+        // the drop runs on this plain test thread.
+        drop(rt);
+        drop(process);
+
+        #[cfg(target_os = "linux")]
+        {
+            // The killed child must be reaped: it may not linger in the process
+            // table, neither as a running process nor as a zombie.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if std::fs::metadata(format!("/proc/{pid}")).is_err() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the child process was not reaped (still in the process table)"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
     }
 
     #[tokio::test]
@@ -885,8 +1107,11 @@ mod tests {
             .arg("-e")
             .arg("setTimeout(() => {}, 60000)")
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stdout(std::process::Stdio::piped());
+        // Deliberately no `kill_on_drop`: if `LspProcess::drop` stopped sending
+        // the kill signal, dropping the `Child` handle would leave the process
+        // running and this test would fail instead of being masked by tokio's
+        // own kill-on-drop behavior.
         let child = command.spawn().unwrap();
         let pid = child.id().expect("the spawned child has a pid");
 
@@ -905,8 +1130,9 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("dropping LspProcess must not block");
 
-        // The child must be dead: either gone from the process table, or a zombie
-        // (killed, but not reaped by its parent yet).
+        // The child must be gone from the process table entirely: `LspProcess::drop`
+        // not only sends the kill signal, it also arranges for the exit status to
+        // be reaped, so the child must not linger as a zombie either.
         #[cfg(target_os = "linux")]
         {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -924,11 +1150,15 @@ mod tests {
                         })
                     });
                 match state {
-                    None | Some('Z') => break,
+                    None => break, // gone: killed and reaped
                     Some(_) if std::time::Instant::now() < deadline => {
+                        // Still running (no kill was sent) or killed but not yet
+                        // reaped: keep waiting until the deadline passes.
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
-                    Some(other) => panic!("the child process is still running (state {other})"),
+                    Some(other) => {
+                        panic!("the child process is still in the process table (state {other})")
+                    }
                 }
             }
         }

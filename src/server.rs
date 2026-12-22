@@ -1,11 +1,12 @@
 //! LSP server lifecycle management and communication.
 
-use crate::config::LspServerConfig;
+use crate::config::{LspServerConfig, WorkspaceConfiguration};
 use crate::error::{LspError, Result};
 use crate::process::LspProcess;
 use crate::protocol::{LspMessage, LspNotification, LspRequest, RequestId, ServerCapabilities};
 use async_trait::async_trait;
 use dashmap::DashMap;
+use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
@@ -38,6 +39,10 @@ pub enum ServerState {
 pub struct LspServer {
     id: ServerId,
     config: LspServerConfig,
+    /// Values to answer the server's `workspace/configuration` requests with.
+    /// Kept off [`LspServerConfig`] so that struct literals and serialized
+    /// configs keep their shape; see [`LspServer::with_workspace_configuration`].
+    workspace_configuration: WorkspaceConfiguration,
     state: Arc<RwLock<ServerState>>,
     capabilities: Arc<RwLock<Option<ServerCapabilities>>>,
     process: Arc<RwLock<Option<LspProcess>>>,
@@ -52,6 +57,7 @@ impl LspServer {
         Self {
             id: id.into(),
             config,
+            workspace_configuration: WorkspaceConfiguration::default(),
             state: Arc::new(RwLock::new(ServerState::Stopped)),
             capabilities: Arc::new(RwLock::new(None)),
             process: Arc::new(RwLock::new(None)),
@@ -59,6 +65,121 @@ impl LspServer {
             restart_count: Arc::new(RwLock::new(0)),
             last_restart: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Provide the value returned when the server asks for the configuration of
+    /// `section` via `workspace/configuration`.
+    ///
+    /// Sections that are not configured are answered with `null`. Useful for servers
+    /// that block until their `workspace/configuration` request is answered (e.g.
+    /// taplo); note that some of them only apply configuration to documents inside
+    /// the workspace folders passed at `initialize` — set `root_path`/`workspace_folder`
+    /// accordingly on the [`LspServerConfig`].
+    ///
+    /// Providing a value also advertises the `workspace.configuration` client
+    /// capability, so servers that only issue `workspace/configuration` requests when
+    /// the client advertises support actually ask for the value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `value` cannot be serialized to JSON; the value is then
+    /// not stored, so a configuration value is never silently dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsp_bridge::{LspServer, LspServerConfig};
+    /// use serde_json::json;
+    ///
+    /// # fn example() -> lsp_bridge::Result<()> {
+    /// let server = LspServer::new("taplo", LspServerConfig::new().command("taplo"))
+    ///     .with_workspace_configuration("taplo", json!({ "format": { "entry": "auto" } }))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_workspace_configuration<K, V>(mut self, section: K, value: V) -> Result<Self>
+    where
+        K: Into<String>,
+        V: Serialize,
+    {
+        let section = section.into();
+        let json_value = serde_json::to_value(&value).map_err(|e| {
+            LspError::invalid_configuration(format!(
+                "Failed to serialize workspace configuration for section '{section}': {e}"
+            ))
+        })?;
+
+        self.workspace_configuration.insert(section, json_value);
+        self.advertise_workspace_configuration_capability();
+        Ok(self)
+    }
+
+    /// Provide the value returned when the server asks for the configuration of
+    /// `section` scoped to the workspace folder (or document) identified by
+    /// `scope_uri`, via `workspace/configuration`.
+    ///
+    /// `scope_uri` must be the URI the server sends in the configuration item's
+    /// `scopeUri` field (typically a workspace folder URI). A scoped value wins for
+    /// its scope; requests for other scopes of the same section fall back to the
+    /// section's unscoped value (see
+    /// [`with_workspace_configuration`](Self::with_workspace_configuration)), and
+    /// sections without any value are answered with `null`.
+    ///
+    /// Like [`with_workspace_configuration`](Self::with_workspace_configuration),
+    /// providing a value advertises the `workspace.configuration` client capability.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `value` cannot be serialized to JSON; the value is then
+    /// not stored, so a configuration value is never silently dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lsp_bridge::{LspServer, LspServerConfig};
+    /// use serde_json::json;
+    ///
+    /// # fn example() -> lsp_bridge::Result<()> {
+    /// let server = LspServer::new("taplo", LspServerConfig::new().command("taplo"))
+    ///     .with_workspace_configuration("taplo", json!({ "format": { "entry": "auto" } }))?
+    ///     .with_workspace_configuration_for_scope(
+    ///         "taplo",
+    ///         "file:///workspace/important",
+    ///         json!({ "format": { "entry": "force" } }),
+    ///     )?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_workspace_configuration_for_scope<K, S, V>(
+        mut self,
+        section: K,
+        scope_uri: S,
+        value: V,
+    ) -> Result<Self>
+    where
+        K: Into<String>,
+        S: AsRef<str>,
+        V: Serialize,
+    {
+        let section = section.into();
+        let scope = scope_uri.as_ref().to_string();
+        let json_value = serde_json::to_value(&value).map_err(|e| {
+            LspError::invalid_configuration(format!(
+                "Failed to serialize workspace configuration for section '{section}' \
+                 (scope '{scope}'): {e}"
+            ))
+        })?;
+
+        self.workspace_configuration
+            .insert_scoped(section, scope, json_value);
+        self.advertise_workspace_configuration_capability();
+        Ok(self)
+    }
+
+    /// Advertise that the client supports `workspace/configuration` requests, so
+    /// servers that gate those requests on the capability issue them.
+    fn advertise_workspace_configuration_capability(&mut self) {
+        self.config.client_capabilities.workspace.configuration = Some(true);
     }
 
     /// Get the server ID.
@@ -110,7 +231,7 @@ impl LspServer {
             child_process,
             self.pending_requests.clone(),
             self.id.clone(),
-            self.config.workspace_configuration.clone(),
+            self.workspace_configuration.clone(),
         )?;
 
         *self.process.write().await = Some(lsp_process);
@@ -443,5 +564,47 @@ mod tests {
 
         // Note: We can't actually test start() without a real LSP server
         // These would be integration tests
+    }
+
+    /// A value whose `Serialize` implementation fails.
+    struct Unserializable;
+
+    impl serde::Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            _serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("not representable as JSON"))
+        }
+    }
+
+    #[test]
+    fn workspace_configuration_builder_reports_serialization_failures() {
+        // A value that cannot be serialized must be reported, not silently dropped.
+        let server = LspServer::new("t", LspServerConfig::new().command("echo"))
+            .with_workspace_configuration("broken", Unserializable);
+
+        assert!(server.is_err());
+    }
+
+    #[test]
+    fn workspace_configuration_advertises_the_client_capability() {
+        // Servers that only issue `workspace/configuration` when the client
+        // advertises support must see the capability once values are configured.
+        let config = LspServerConfig::new().command("echo");
+
+        let without = LspServer::new("t", config.clone());
+        assert!(
+            without.build_initialize_params()["capabilities"]["workspace"]["configuration"]
+                .is_null()
+        );
+
+        let with = without
+            .with_workspace_configuration("taplo", serde_json::json!({}))
+            .unwrap();
+        assert_eq!(
+            with.build_initialize_params()["capabilities"]["workspace"]["configuration"],
+            serde_json::json!(true)
+        );
     }
 }

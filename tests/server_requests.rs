@@ -1,6 +1,6 @@
 //! Servers that block until their `workspace/configuration` request is answered (taplo-style)
 //! must not deadlock the bridge: every server request gets a response, and configured values
-//! can be provided via `LspServerConfig::workspace_configuration`.
+//! can be provided via `LspServer::with_workspace_configuration`.
 
 use std::path::Path;
 use std::time::Duration;
@@ -143,11 +143,9 @@ async fn configured_workspace_configuration_values_are_returned() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("marker.txt");
 
-    let mut server = LspServer::new(
-        "blocking-configured",
-        config(dir.path(), &marker)
-            .workspace_configuration("taplo", json!({ "format": { "entry": "auto" } })),
-    );
+    let mut server = LspServer::new("blocking-configured", config(dir.path(), &marker))
+        .with_workspace_configuration("taplo", json!({ "format": { "entry": "auto" } }))
+        .unwrap();
     server.start().await.unwrap();
 
     let symbols = request_document_symbols(&server).await;

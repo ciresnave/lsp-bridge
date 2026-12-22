@@ -263,7 +263,7 @@ pub mod utils; // Add process module
 // Re-export main types for convenience
 pub use bridge::LspBridge;
 pub use client::LspClient;
-pub use config::{LspClientCapabilities, LspServerConfig};
+pub use config::{LspClientCapabilities, LspServerConfig, WorkspaceConfiguration};
 pub use error::{LspBridgeError, LspError, Result};
 pub use hardening::{HardeningConfig, HardeningManager, ResourceLimits};
 pub use monitoring::{HealthStatus, MetricsCollector, MetricsSnapshot};

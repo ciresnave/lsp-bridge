@@ -7,6 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Configuration for an LSP server instance.
+///
+/// Values to answer a server's `workspace/configuration` requests with are not part of
+/// this configuration; provide them through [`crate::LspServer::with_workspace_configuration`]
+/// (or [`WorkspaceConfiguration`] passed to
+/// [`crate::process::LspProcess::with_workspace_configuration`]) so that this struct keeps
+/// its shape for callers that build it with a struct literal or deserialize saved configs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspServerConfig {
     /// Command to execute the LSP server
@@ -26,13 +32,6 @@ pub struct LspServerConfig {
 
     /// Workspace folders
     pub workspace_folders: Vec<PathBuf>,
-
-    /// Values to answer `workspace/configuration` requests with, keyed by configuration
-    /// section. Sections that are not set here are answered with `null`.
-    ///
-    /// Note: some servers (taplo) only apply configuration to documents inside the workspace
-    /// folders passed at `initialize` — set `root_path`/`workspace_folder` accordingly.
-    pub workspace_configuration: HashMap<String, serde_json::Value>,
 
     /// Initialization options to send to the server
     pub initialization_options: Option<serde_json::Value>,
@@ -68,7 +67,6 @@ impl Default for LspServerConfig {
             environment: HashMap::new(),
             root_path: None,
             workspace_folders: Vec::new(),
-            workspace_configuration: HashMap::new(),
             initialization_options: None,
             client_capabilities: LspClientCapabilities::default(),
             startup_timeout: Duration::from_secs(30),
@@ -161,23 +159,6 @@ impl LspServerConfig {
         self
     }
 
-    /// Provide the value returned when the server asks for the configuration of `section`
-    /// via `workspace/configuration`.
-    ///
-    /// Sections that are not set this way are answered with `null`. Useful for servers that
-    /// block until their `workspace/configuration` request is answered (e.g. taplo).
-    pub fn workspace_configuration<K, V>(mut self, section: K, value: V) -> Self
-    where
-        K: Into<String>,
-        V: Serialize,
-    {
-        if let Ok(json_value) = serde_json::to_value(value) {
-            self.workspace_configuration
-                .insert(section.into(), json_value);
-        }
-        self
-    }
-
     /// Set initialization options
     pub fn initialization_options(mut self, options: serde_json::Value) -> Self {
         self.initialization_options = Some(options);
@@ -253,6 +234,87 @@ impl LspServerConfig {
         }
 
         Ok(())
+    }
+}
+
+/// Values to answer `workspace/configuration` requests with.
+///
+/// Values are stored per configuration section. A section can hold one unscoped value
+/// and, for each scope URI, one scoped value. A request for a section is answered with
+/// the value scoped to the requested `scopeUri`, if one was configured for it, otherwise
+/// with the section's unscoped value, otherwise with `null`.
+///
+/// # Examples
+///
+/// ```
+/// use lsp_bridge::config::WorkspaceConfiguration;
+/// use serde_json::json;
+///
+/// let mut configuration = WorkspaceConfiguration::default();
+/// configuration.insert("taplo", json!({ "format": { "entry": "auto" } }));
+/// configuration.insert_scoped(
+///     "taplo",
+///     "file:///workspace/important",
+///     json!({ "format": { "entry": "force" } }),
+/// );
+///
+/// // The scoped value wins inside its scope...
+/// assert_eq!(
+///     configuration.get("taplo", Some("file:///workspace/important")),
+///     Some(&json!({ "format": { "entry": "force" } }))
+/// );
+/// // ...other scopes fall back to the unscoped value...
+/// assert_eq!(
+///     configuration.get("taplo", Some("file:///workspace/other")),
+///     Some(&json!({ "format": { "entry": "auto" } }))
+/// );
+/// // ...and sections that were never configured have no value.
+/// assert_eq!(configuration.get("other", None), None);
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceConfiguration {
+    /// Section → (scope URI → value); the `None` scope key holds the unscoped value.
+    values: HashMap<String, HashMap<Option<String>, serde_json::Value>>,
+}
+
+impl WorkspaceConfiguration {
+    /// Set the value answered for `section` when it is requested without a scope URI.
+    ///
+    /// Values set with [`WorkspaceConfiguration::insert_scoped`] keep overriding this
+    /// value for their own scope.
+    pub fn insert(&mut self, section: impl Into<String>, value: serde_json::Value) {
+        self.values
+            .entry(section.into())
+            .or_default()
+            .insert(None, value);
+    }
+
+    /// Set the value answered for `section` when it is requested with `scope_uri`.
+    pub fn insert_scoped(
+        &mut self,
+        section: impl Into<String>,
+        scope_uri: impl Into<String>,
+        value: serde_json::Value,
+    ) {
+        self.values
+            .entry(section.into())
+            .or_default()
+            .insert(Some(scope_uri.into()), value);
+    }
+
+    /// Get the value configured for `section`: the value scoped to `scope_uri` when
+    /// there is one, otherwise the unscoped value. Returns `None` when the section
+    /// has no value that applies, which callers answer with `null`.
+    pub fn get(&self, section: &str, scope_uri: Option<&str>) -> Option<&serde_json::Value> {
+        let by_scope = self.values.get(section)?;
+
+        if let Some(scope_uri) = scope_uri
+            && let Some(value) = by_scope.get(&Some(scope_uri.to_string()))
+        {
+            return Some(value);
+        }
+
+        by_scope.get(&None)
     }
 }
 
@@ -464,5 +526,24 @@ mod tests {
     fn test_client_capabilities_default() {
         let capabilities = LspClientCapabilities::default();
         assert!(capabilities.experimental.is_none());
+    }
+
+    #[test]
+    fn test_config_shape_stays_backward_compatible() {
+        // Callers build `LspServerConfig` with struct literals and deserialize saved
+        // configs: a required field added here would break both. Workspace
+        // configuration is provided through `LspServer` instead, so it must not
+        // appear as a serialized field of this struct.
+        let config = LspServerConfig::new().command("taplo").arg("lsp");
+
+        let json = serde_json::to_value(&config).unwrap();
+        assert!(
+            json.get("workspace_configuration").is_none(),
+            "workspace configuration must not be a field of LspServerConfig"
+        );
+
+        let restored: LspServerConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.command, "taplo");
+        assert_eq!(restored.args, vec!["lsp"]);
     }
 }
