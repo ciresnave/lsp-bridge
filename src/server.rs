@@ -106,10 +106,11 @@ impl LspServer {
 
         // Start the server process
         let child_process = self.spawn_process().await?;
-        let lsp_process = LspProcess::new(
+        let lsp_process = LspProcess::with_workspace_configuration(
             child_process,
             self.pending_requests.clone(),
             self.id.clone(),
+            self.config.workspace_configuration.clone(),
         )?;
 
         *self.process.write().await = Some(lsp_process);

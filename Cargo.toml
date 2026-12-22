@@ -36,7 +36,6 @@ lsp-types = "0.97"
 async-trait = "0.1"
 thiserror = "2.0"
 dashmap = "6.1"
-futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.0", features = ["v4"] }
@@ -47,6 +46,7 @@ url = "2.4"
 tokio-test = "0.4"
 tempfile = "3.8"
 criterion = { version = "0.8", features = ["html_reports"] }
+futures = "0.3"
 tokio = { version = "1.0", features = ["test-util", "macros"] }
 rand = "0.10"
 

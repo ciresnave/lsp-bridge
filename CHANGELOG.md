@@ -5,6 +5,17 @@ All notable changes to the LSP Bridge project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Server-to-client requests are now answered instead of dropped. JSON-RPC requires a response to every request, and servers such as taplo block all further work until their `workspace/configuration` request is answered — previously such requests were parsed, logged, and then silently discarded, deadlocking the server (e.g. `documentSymbol` hung indefinitely). Now: `workspace/configuration` is answered with one value per requested item, `client/registerCapability`, `client/unregisterCapability` and `window/showMessageRequest` are accepted (no action selected), and unknown methods get `MethodNotFound` (-32601).
+- Dropping an `LspProcess` whose server is still running no longer hangs: the drop killed the process by blocking on `Child::kill`, which waits for the exit status and therefore deadlocks whenever a runtime is not actively driving its scheduler (e.g. while unwinding from a panic, or from async context). It now sends the kill signal synchronously, like tokio's own `kill_on_drop`.
+
+### Added
+
+- `LspServerConfig::workspace_configuration(section, value)` provides the value returned when a server asks for the configuration of `section`; sections without a configured value are answered with `null`. (`LspProcess::with_workspace_configuration` exposes the same at the process level.) Note: some servers (taplo) only apply configuration to documents inside the workspace folders passed at `initialize` — set `root_path`/`workspace_folder` accordingly.
+
 ## [0.4.7] - 2026-12-20 (allocated by pm-assist; additive behaviour change, not breaking)
 
 - Stopping a ready server (`stop_server`, and when the bridge is dropped or shut down) sends it `shutdown` and `exit` before ending its process. A server that does not answer is ended after a short bounded wait.

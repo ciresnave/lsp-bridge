@@ -27,6 +27,13 @@ pub struct LspServerConfig {
     /// Workspace folders
     pub workspace_folders: Vec<PathBuf>,
 
+    /// Values to answer `workspace/configuration` requests with, keyed by configuration
+    /// section. Sections that are not set here are answered with `null`.
+    ///
+    /// Note: some servers (taplo) only apply configuration to documents inside the workspace
+    /// folders passed at `initialize` — set `root_path`/`workspace_folder` accordingly.
+    pub workspace_configuration: HashMap<String, serde_json::Value>,
+
     /// Initialization options to send to the server
     pub initialization_options: Option<serde_json::Value>,
 
@@ -61,6 +68,7 @@ impl Default for LspServerConfig {
             environment: HashMap::new(),
             root_path: None,
             workspace_folders: Vec::new(),
+            workspace_configuration: HashMap::new(),
             initialization_options: None,
             client_capabilities: LspClientCapabilities::default(),
             startup_timeout: Duration::from_secs(30),
@@ -150,6 +158,23 @@ impl LspServerConfig {
     /// Add a single workspace folder
     pub fn workspace_folder<P: AsRef<Path>>(mut self, folder: P) -> Self {
         self.workspace_folders.push(folder.as_ref().to_path_buf());
+        self
+    }
+
+    /// Provide the value returned when the server asks for the configuration of `section`
+    /// via `workspace/configuration`.
+    ///
+    /// Sections that are not set this way are answered with `null`. Useful for servers that
+    /// block until their `workspace/configuration` request is answered (e.g. taplo).
+    pub fn workspace_configuration<K, V>(mut self, section: K, value: V) -> Self
+    where
+        K: Into<String>,
+        V: Serialize,
+    {
+        if let Ok(json_value) = serde_json::to_value(value) {
+            self.workspace_configuration
+                .insert(section.into(), json_value);
+        }
         self
     }
 
