@@ -199,10 +199,13 @@ impl LspServer {
     /// notifications and wait for a `tsserver/response` notification back.
     ///
     /// `sender` must come from a bounded [`mpsc`] channel: once the queue is full, further
-    /// notifications are dropped (with a warning) instead of growing without limit, so a slow
-    /// application cannot exhaust memory — and the reader task is never blocked on it, which
-    /// would stall every other message, including the answers servers wait for. Pick a
-    /// capacity that fits the application's burst profile.
+    /// notifications are dropped instead of growing without limit, so a slow application
+    /// cannot exhaust memory — the warning is rate-limited (the first drop and every hundredth
+    /// thereafter) so drops cannot become unbounded log volume either — a channel whose
+    /// receiver is gone is stopped after one attempt instead of being retried per
+    /// notification, and the reader task is never blocked on it, which would stall every
+    /// other message, including the answers servers wait for. Pick a capacity that fits the
+    /// application's burst profile.
     ///
     /// The channel is kept off [`LspServerConfig`] so that struct literals and serialized
     /// configs keep their shape, like [`LspServer::with_workspace_configuration`].
@@ -214,7 +217,8 @@ impl LspServer {
     /// use tokio::sync::mpsc;
     ///
     /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// // Bounded queue: notifications are dropped (with a warning) when it fills up.
+    /// // Bounded queue: notifications are dropped when it fills up (warnings are
+    /// // rate-limited so drops cannot become unbounded log volume).
     /// let (tx, mut rx) = mpsc::channel::<LspNotification>(64);
     /// let config = LspServerConfig::new().command("vue-language-server");
     ///

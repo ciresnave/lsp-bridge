@@ -45,8 +45,11 @@ use tracing::{debug, error, info, warn};
 /// complete — Volar-based servers, for example, proxy tsserver commands as `tsserver/request`
 /// notifications and block all further work until a `tsserver/response` notification comes
 /// back. The channel is bounded: once its queue is full, further notifications are dropped
-/// (with a warning) instead of growing without limit, and the reader task is never blocked on
-/// it, which would stall every other message including the answers servers wait for.
+/// instead of growing without limit — the warning is rate-limited (the first drop and every
+/// hundredth thereafter) so a chatty server against a stalled application cannot turn drops
+/// into unbounded log volume — and the reader task is never blocked on it, which would stall
+/// every other message including the answers servers wait for. A channel whose receiver is
+/// gone is stopped after one attempt instead of being retried for every later notification.
 ///
 /// # Examples
 ///
@@ -90,6 +93,72 @@ pub struct LspProcess {
     message_tx: mpsc::UnboundedSender<LspMessage>,
     /// Task handles for cleanup
     _handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// Reader-side state of the notification forwarding.
+///
+/// Two failure modes must not turn into per-notification work:
+///
+/// - A gone receiver (`TrySendError::Closed`) retires the channel: the reader
+///   cannot retire the application's sender, but it can stop trying —
+///   otherwise every later notification would clone and attempt a send that
+///   can never succeed, and the log line would claim a state the reader never
+///   reaches. After retirement notifications are simply not forwarded; the
+///   bridge's own handling of them is unaffected.
+/// - A full queue drops the notification (the reader must never block on it);
+///   the drop is counted and the warning is rate-limited, because a chatty
+///   server — diagnostics bursts are exactly the forwarded traffic — against a
+///   stalled application would otherwise turn the drop path into unbounded
+///   log volume.
+struct NotificationForwarding {
+    /// The application's channel; `None` once its receiver is gone.
+    channel: Option<mpsc::Sender<LspNotification>>,
+    /// Notifications dropped because the queue was full, ever.
+    dropped: usize,
+}
+
+/// How often the full-queue warning repeats after the first drop: it fires on
+/// the first dropped notification and every this-many-th one thereafter, so
+/// the running total stays visible without logging per notification.
+const FULL_QUEUE_WARN_INTERVAL: usize = 100;
+
+impl NotificationForwarding {
+    fn new(channel: Option<mpsc::Sender<LspNotification>>) -> Self {
+        Self {
+            channel,
+            dropped: 0,
+        }
+    }
+
+    /// Forward one notification to the application's channel, if any. Never
+    /// blocks: a full queue drops the notification (with a rate-limited
+    /// warning), and a gone receiver retires the channel so later
+    /// notifications are not retried against it.
+    fn try_forward(&mut self, notification: &LspNotification) {
+        let Some(channel) = self.channel.as_ref() else {
+            return;
+        };
+
+        match channel.try_send(notification.clone()) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.dropped += 1;
+                if self.dropped == 1 || self.dropped.is_multiple_of(FULL_QUEUE_WARN_INTERVAL) {
+                    warn!(
+                        "Notification channel is full; dropped '{}' ({dropped} dropped so far)",
+                        notification.method,
+                        dropped = self.dropped
+                    );
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                debug!(
+                    "Notification channel receiver is gone; not forwarding notifications anymore"
+                );
+                self.channel = None;
+            }
+        }
+    }
 }
 
 impl LspProcess {
@@ -160,7 +229,8 @@ impl LspProcess {
     /// Behaves like [`LspProcess::new`], except that `workspace/configuration` requests are
     /// answered from `workspace_configuration`: every requested item is resolved by its
     /// `section` and `scopeUri` — the value scoped to the item wins, otherwise the
-    /// section's unscoped value, otherwise `null`.
+    /// section's unscoped value, otherwise `null`; an item that names no section (or an
+    /// empty one) is answered with the whole configuration.
     ///
     /// Note: providing values at the process level does not advertise the
     /// `workspace.configuration` client capability — the process does not own the
@@ -238,9 +308,11 @@ impl LspProcess {
     /// such as the `tsserver/request` notifications Volar-based servers send.
     ///
     /// `notification_channel` must come from a bounded [`mpsc`] channel: once its queue is
-    /// full, further notifications are dropped (with a warning) instead of growing without
-    /// limit, and the reader task is never blocked on it. Pick a capacity that fits the
-    /// application's burst profile.
+    /// full, further notifications are dropped instead of growing without limit (the warning
+    /// is rate-limited so drops cannot become unbounded log volume), a channel whose receiver
+    /// is gone is stopped after one attempt instead of being retried per notification, and
+    /// the reader task is never blocked on it. Pick a capacity that fits the application's
+    /// burst profile.
     ///
     /// # Arguments
     ///
@@ -267,7 +339,8 @@ impl LspProcess {
     ///     .stdout(std::process::Stdio::piped())
     ///     .spawn()?;
     ///
-    /// // Bounded queue: notifications are dropped (with a warning) when it fills up.
+    /// // Bounded queue: notifications are dropped when it fills up (warnings are
+    /// // rate-limited so drops cannot become unbounded log volume).
     /// let (tx, mut rx) = mpsc::channel::<LspNotification>(64);
     ///
     /// let _process = LspProcess::with_notification_channel(
@@ -497,6 +570,9 @@ impl LspProcess {
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
+            // Owned by this task so a closed channel can be retired instead of
+            // being retried for every subsequent notification.
+            let mut forwarding = NotificationForwarding::new(notification_channel);
 
             loop {
                 match Self::read_message_internal(&mut reader).await {
@@ -506,7 +582,7 @@ impl LspProcess {
                             &pending_requests,
                             &outgoing,
                             &workspace_configuration,
-                            notification_channel.as_ref(),
+                            &mut forwarding,
                         )
                         .await
                         {
@@ -617,7 +693,7 @@ impl LspProcess {
         pending_requests: &DashMap<RequestId, oneshot::Sender<Result<Value>>>,
         outgoing: &mpsc::UnboundedSender<LspMessage>,
         workspace_configuration: &WorkspaceConfiguration,
-        notification_channel: Option<&mpsc::Sender<LspNotification>>,
+        notification_forwarding: &mut NotificationForwarding,
     ) -> Result<()> {
         let message: LspMessage = serde_json::from_str(content)
             .map_err(|e| LspError::protocol(format!("Failed to parse LSP message: {e}")))?;
@@ -646,27 +722,7 @@ impl LspProcess {
                 // a channel (LspServer::with_notification_channel) may need to act on
                 // notifications the bridge cannot answer itself, such as the `tsserver/request`
                 // notifications Volar-based servers send and wait for a reply to.
-                if let Some(channel) = notification_channel {
-                    // Bounded queue: `try_send` never blocks the reader task on a slow
-                    // application — that would stall every other message, including the
-                    // answers servers wait for — so a full queue drops the notification
-                    // (loudly) instead of letting it grow without limit.
-                    match channel.try_send(notification.clone()) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            warn!(
-                                "Notification channel is full; dropped '{}'",
-                                notification.method
-                            );
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            debug!(
-                                "Notification channel receiver is gone; not forwarding '{}' anymore",
-                                notification.method
-                            );
-                        }
-                    }
-                }
+                notification_forwarding.try_forward(&notification);
                 // Handle server notifications (e.g., diagnostics, log messages)
                 match notification.method.as_str() {
                     "textDocument/publishDiagnostics" => {
@@ -784,16 +840,19 @@ impl LspProcess {
                             .map(|item| {
                                 let scope_uri = item.scope_uri.as_ref().map(|uri| uri.as_str());
                                 match item.section.as_deref() {
+                                    // An item that names no section — or an empty one — asks
+                                    // for the whole configuration: some servers spell it both
+                                    // ways, so both get every configured section instead of
+                                    // skipping the lookup (or, for the empty spelling,
+                                    // answering `null` unless a section literally named `""`
+                                    // was configured).
+                                    None | Some("") => {
+                                        Value::Object(workspace_configuration.get_all(scope_uri))
+                                    }
                                     Some(section) => workspace_configuration
                                         .get(section, scope_uri)
                                         .cloned()
                                         .unwrap_or(Value::Null),
-                                    // An item that names no section asks for the whole
-                                    // configuration: answer with every configured section
-                                    // instead of skipping the lookup.
-                                    None => {
-                                        Value::Object(workspace_configuration.get_all(scope_uri))
-                                    }
                                 }
                             })
                             .collect();
@@ -966,35 +1025,52 @@ impl Drop for LspProcess {
             // Already reaped (for example by `kill` or `wait`): dropping the
             // handle is clean, no reaper is needed.
             if child.try_wait().ok().flatten().is_none() {
-                // The child travels to the reaper over a channel because a
-                // failed `spawn` consumes its closure: keeping the handle out
-                // of it leaves it available for the synchronous fallback
-                // below.
-                let (child_tx, child_rx) = std::sync::mpsc::channel::<Child>();
+                // The child waits in a shared slot instead of travelling
+                // inside the closure: a failed `spawn` consumes its closure
+                // (dropping the slot clone it captured), which leaves the
+                // child here for the fallback below. A send-side channel
+                // cannot offer the same guarantee: `SendError` discards the
+                // value it was handed, so a failed hand-off would strand the
+                // child with tokio's drop semantics instead of the fallback.
+                let child_slot = Arc::new(std::sync::Mutex::new(Some(child)));
+                let reaper_slot = Arc::clone(&child_slot);
                 let spawned = std::thread::Builder::new()
                     .name("lsp-process-reaper".to_string())
                     .spawn(move || {
-                        if let Ok(child) = child_rx.recv() {
+                        // Taking the child is this thread's first action, so
+                        // there is no window in which it can die before the
+                        // hand-off; if it somehow did not happen, the slot's
+                        // own drop leaves the child to tokio's handle-drop
+                        // semantics (orphan queue).
+                        if let Some(child) = take_reaper_child(&reaper_slot) {
                             reap_killed_child(child, kill_confirmed, UNCONFIRMED_KILL_GRACE);
                         }
                     });
 
-                match spawned {
-                    Ok(_) => {
-                        let _ = child_tx.send(child);
-                    }
-                    Err(_) => {
-                        // The OS refused the reaper thread (resource
-                        // exhaustion). Reap synchronously instead — bounded,
-                        // so `Drop` cannot hang — rather than leave the killed
-                        // child a zombie when no runtime is left to drain
-                        // tokio's orphan queue.
-                        reap_killed_child_bounded(child);
+                if let Err(e) = spawned {
+                    // The OS refused the reaper thread (resource exhaustion):
+                    // fall back rather than leave the killed child to a queue
+                    // that may never be drained. The failed spawn only
+                    // consumed the closure — the slot still holds the child.
+                    warn!(
+                        "Could not spawn a reaper thread for the killed LSP server process ({e}); reaping it inline"
+                    );
+                    if let Some(child) = take_reaper_child(&child_slot) {
+                        reap_killed_child_fallback(child);
                     }
                 }
             }
         }
     }
+}
+
+/// Take the killed child out of the `Drop` hand-off slot (see `LspProcess`'s
+/// `Drop`). Recovers from a poisoned lock rather than losing the child to it:
+/// the guarded operation cannot panic, so poisoning should not occur.
+fn take_reaper_child(slot: &std::sync::Mutex<Option<Child>>) -> Option<Child> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
 }
 
 /// How long the reaper waits for a child whose kill could not be confirmed
@@ -1037,18 +1113,36 @@ fn reap_killed_child(mut child: Child, kill_confirmed: bool, grace: std::time::D
     }
 }
 
-/// How long the fallback reaper in `Drop` waits before giving up (see
-/// [`reap_killed_child_bounded`]).
+/// How long the inline wait in [`reap_killed_child_fallback`] is bounded by.
 const REAP_FALLBACK_TIMEOUT_SECS: u64 = 5;
 
-/// Bounded variant of [`reap_killed_child`] for `Drop`'s fallback path when the
-/// reaper thread could not be spawned.
+/// Fallback reaping for when the reaper thread could not be spawned. The
+/// hand-off itself has no failure mode: the child waits in a shared slot
+/// (see `LspProcess`'s `Drop`) that a failed spawn leaves intact.
 ///
-/// The kill has already been attempted, so the exit is usually imminent, but a
-/// process stuck in an uninterruptible state must not hold `Drop` open forever:
-/// after the deadline the handle is dropped, falling back to tokio's orphan
-/// queue (and cleanup when this process exits).
-fn reap_killed_child_bounded(mut child: Child) {
+/// `Drop` can run on an executor thread, and under exactly the resource
+/// exhaustion that makes a thread spawn fail, blocking that thread for seconds
+/// would stall every other task — so this never waits while a runtime is in
+/// sight: [`tokio::runtime::Handle::try_current`] succeeding means tokio's
+/// orphan queue — which that runtime keeps draining while it runs — collects
+/// the exit status of the dropped handle, exactly as it would for any child
+/// dropped without being waited on. (If the runtime is itself shutting down,
+/// the child may linger as a zombie until this process exits — the price of
+/// not stalling the executor.)
+///
+/// With no runtime in sight the orphan queue may never be drained, so the
+/// exit is waited for here. The kill has already been attempted, so the exit
+/// is usually imminent, but a process stuck in an uninterruptible state must
+/// not hold `Drop` open forever: the wait is bounded by
+/// [`REAP_FALLBACK_TIMEOUT_SECS`], after which the handle is dropped, falling
+/// back to tokio's orphan queue (and cleanup when this process exits).
+fn reap_killed_child_fallback(mut child: Child) {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // A runtime is here to drain tokio's orphan queue: dropping the
+        // handle hands the child to it without blocking this thread.
+        return;
+    }
+
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(REAP_FALLBACK_TIMEOUT_SECS);
     loop {
@@ -1076,12 +1170,13 @@ mod tests {
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"boom"}}}}"#);
         let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
+        let mut forwarding = NotificationForwarding::new(None);
         LspProcess::handle_incoming_message(
             &body,
             &pending,
             &outgoing_tx,
             &WorkspaceConfiguration::default(),
-            None,
+            &mut forwarding,
         )
         .await
         .unwrap();
@@ -1118,13 +1213,14 @@ mod tests {
     ) -> LspResponse {
         let pending = DashMap::new();
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
+        let mut forwarding = NotificationForwarding::new(None);
 
         LspProcess::handle_incoming_message(
             body,
             &pending,
             &outgoing_tx,
             &workspace_configuration,
-            None,
+            &mut forwarding,
         )
         .await
         .unwrap();
@@ -1184,6 +1280,28 @@ mod tests {
             Some(Value::Array(vec![serde_json::json!({
                 "taplo": { "scope": "default" }
             })]))
+        );
+
+        // Some servers spell "the whole configuration" as an empty section instead of
+        // omitting it: it must get the same answer, not `null` (unless a section
+        // literally named `""` was configured, which none was).
+        let empty_section_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "workspace/configuration",
+            "params": { "items": [{ "section": "" }, {}] },
+        })
+        .to_string();
+
+        let response =
+            response_to_request(&empty_section_body, workspace_configuration.clone()).await;
+
+        assert_eq!(
+            response.result,
+            Some(Value::Array(vec![
+                serde_json::json!({ "taplo": { "scope": "default" } }),
+                serde_json::json!({ "taplo": { "scope": "default" } }),
+            ]))
         );
 
         // An item carrying a scopeUri resolves every section against that scope.
@@ -1474,13 +1592,14 @@ mod tests {
         let pending = DashMap::new();
         let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
         let (channel_tx, mut channel_rx) = mpsc::channel::<LspNotification>(4);
+        let mut forwarding = NotificationForwarding::new(Some(channel_tx));
 
         LspProcess::handle_incoming_message(
             body,
             &pending,
             &outgoing_tx,
             &WorkspaceConfiguration::default(),
-            Some(&channel_tx),
+            &mut forwarding,
         )
         .await
         .unwrap();
@@ -1542,6 +1661,7 @@ mod tests {
         let pending = DashMap::new();
         let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
         let (channel_tx, mut channel_rx) = mpsc::channel::<LspNotification>(1);
+        let mut forwarding = NotificationForwarding::new(Some(channel_tx));
 
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -1556,7 +1676,7 @@ mod tests {
                 &pending,
                 &outgoing_tx,
                 &WorkspaceConfiguration::default(),
-                Some(&channel_tx),
+                &mut forwarding,
             )
             .await
             .unwrap();
@@ -1568,6 +1688,62 @@ mod tests {
             channel_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+        // The drops are counted, not logged per notification: the warning fires
+        // on the first drop and every FULL_QUEUE_WARN_INTERVAL-th thereafter.
+        assert_eq!(forwarding.dropped, 2);
+    }
+
+    #[tokio::test]
+    async fn a_closed_notification_channel_is_retired_after_one_attempt() {
+        // The application dropped its receiver: the reader must stop forwarding
+        // instead of cloning and retrying a send that can never succeed for
+        // every later notification (and logging that it "will not anymore").
+        let pending = DashMap::new();
+        let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
+        let (channel_tx, channel_rx) = mpsc::channel::<LspNotification>(4);
+        drop(channel_rx);
+        let mut forwarding = NotificationForwarding::new(Some(channel_tx));
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "tsserver/request",
+            "params": [1, "_vue:projectInfo", {}],
+        })
+        .to_string();
+
+        // The first notification meets the closed channel ...
+        LspProcess::handle_incoming_message(
+            &body,
+            &pending,
+            &outgoing_tx,
+            &WorkspaceConfiguration::default(),
+            &mut forwarding,
+        )
+        .await
+        .unwrap();
+
+        // ... and retires it: later notifications are not retried against it.
+        assert!(
+            forwarding.channel.is_none(),
+            "the sender must be retired once the receiver is gone"
+        );
+
+        LspProcess::handle_incoming_message(
+            &body,
+            &pending,
+            &outgoing_tx,
+            &WorkspaceConfiguration::default(),
+            &mut forwarding,
+        )
+        .await
+        .unwrap();
+        assert!(forwarding.channel.is_none());
+
+        // The bridge's own handling is unaffected by the retired channel.
+        assert_eq!(
+            forwarding.dropped, 0,
+            "a closed channel must not count as a drop"
+        );
     }
 
     #[tokio::test]
@@ -1731,6 +1907,96 @@ mod tests {
                          kill-on-drop did not end it"
                     ),
                 }
+            }
+        }
+    }
+
+    /// The inline fallback must not stall an executor thread: `Drop` can run
+    /// inside an async task, and under the resource exhaustion that makes a
+    /// reaper thread spawn fail, blocking that thread for the bounded wait
+    /// would stall every other task. While a runtime is in sight, tokio's
+    /// orphan queue — which that runtime keeps draining — collects the exit
+    /// status instead, so the fallback returns without waiting. Here the child
+    /// stays alive (the case an unconfirmed kill leaves behind), which the wait
+    /// path would poll for the full bound.
+    #[tokio::test]
+    async fn fallback_reap_does_not_wait_while_a_runtime_is_in_sight() {
+        let mut command = tokio::process::Command::new("node");
+        command
+            .arg("-e")
+            .arg("setTimeout(() => {}, 60000)")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            // The fallback drops the handle instead of waiting; kill-on-drop
+            // ends the abandoned child, so no stray running process is left.
+            .kill_on_drop(true);
+        let child = command.spawn().unwrap();
+
+        // Inside this test a runtime is driving this thread: the fallback must
+        // hand the child to tokio's orphan queue instead of polling for the
+        // exit of a child that may never come.
+        let started = std::time::Instant::now();
+        reap_killed_child_fallback(child);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "the fallback blocked an executor thread for {elapsed:?} instead of \
+             handing the child to tokio's orphan queue"
+        );
+    }
+
+    /// With no runtime in sight the orphan queue may never be drained, so the
+    /// fallback waits for the exit synchronously — bounded, and short in
+    /// practice because the kill has already been sent.
+    #[test]
+    fn fallback_reap_waits_for_an_exited_child_when_no_runtime_is_left() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let mut child = rt.block_on(async {
+            let mut command = tokio::process::Command::new("node");
+            command
+                .arg("-e")
+                .arg("setTimeout(() => {}, 60000)")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped());
+            command.spawn().unwrap()
+        });
+        let pid = child.id().expect("the spawned child has a pid");
+
+        // No runtime may be left driving anything on this thread: the orphan
+        // queue would never be drained, so only the inline wait can reap.
+        drop(rt);
+
+        // Mimic `Drop`: the kill signal is sent before the hand-off fails.
+        let _ = child.start_kill();
+
+        let started = std::time::Instant::now();
+        reap_killed_child_fallback(child);
+        // SIGKILL cannot be caught or ignored: the wait must end with the
+        // reaping, not with the bound.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(REAP_FALLBACK_TIMEOUT_SECS),
+            "the inline wait did not end on the child's exit"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            // Reaped by the inline wait: the pid must be gone from the
+            // process table (no zombie — no runtime is left to reap it).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if std::fs::metadata(format!("/proc/{pid}")).is_err() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the killed child was not reaped (still in the process table)"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
     }

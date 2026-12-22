@@ -328,8 +328,9 @@ impl WorkspaceConfiguration {
     /// for its scope, otherwise its unscoped value). Sections without any applicable
     /// value are absent from the result.
     ///
-    /// This answers `workspace/configuration` items that do not name a `section`: such
-    /// an item asks for the whole configuration instead of one section's value.
+    /// This answers `workspace/configuration` items that do not name a `section` (or name
+    /// an empty one): such an item asks for the whole configuration instead of one
+    /// section's value.
     pub fn get_all(&self, scope_uri: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
         self.values
             .keys()
