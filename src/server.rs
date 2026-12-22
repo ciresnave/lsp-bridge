@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::process::Command;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::{info, warn};
 
@@ -43,6 +43,10 @@ pub struct LspServer {
     /// Kept off [`LspServerConfig`] so that struct literals and serialized
     /// configs keep their shape; see [`LspServer::with_workspace_configuration`].
     workspace_configuration: WorkspaceConfiguration,
+    /// Channel every notification from the server is forwarded to, if set. Kept
+    /// off [`LspServerConfig`] so that struct literals and serialized configs
+    /// keep their shape; see [`LspServer::with_notification_channel`].
+    notification_channel: Option<mpsc::Sender<LspNotification>>,
     state: Arc<RwLock<ServerState>>,
     capabilities: Arc<RwLock<Option<ServerCapabilities>>>,
     process: Arc<RwLock<Option<LspProcess>>>,
@@ -58,6 +62,7 @@ impl LspServer {
             id: id.into(),
             config,
             workspace_configuration: WorkspaceConfiguration::default(),
+            notification_channel: None,
             state: Arc::new(RwLock::new(ServerState::Stopped)),
             capabilities: Arc::new(RwLock::new(None)),
             process: Arc::new(RwLock::new(None)),
@@ -182,6 +187,68 @@ impl LspServer {
         self.config.client_capabilities.workspace.configuration = Some(true);
     }
 
+    /// Forward every notification the server sends to `sender`.
+    ///
+    /// The bridge logs the notifications it knows (diagnostics, window messages) but does not
+    /// act on them, and it cannot interpret server-private protocols. Applications that need
+    /// to see or answer such notifications receive them here instead and can reply over the
+    /// server itself (e.g. with [`LspServer::notify`]).
+    ///
+    /// This is how servers that block on a notification round-trip are unblocked: Volar-based
+    /// servers such as `@vue/language-server` 3.x proxy tsserver commands as `tsserver/request`
+    /// notifications and wait for a `tsserver/response` notification back.
+    ///
+    /// `sender` must come from a bounded [`mpsc`] channel: once the queue is full, further
+    /// notifications are dropped (with a warning) instead of growing without limit, so a slow
+    /// application cannot exhaust memory — and the reader task is never blocked on it, which
+    /// would stall every other message, including the answers servers wait for. Pick a
+    /// capacity that fits the application's burst profile.
+    ///
+    /// The channel is kept off [`LspServerConfig`] so that struct literals and serialized
+    /// configs keep their shape, like [`LspServer::with_workspace_configuration`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use lsp_bridge::{LspNotification, LspServer, LspServerConfig};
+    /// use tokio::sync::mpsc;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Bounded queue: notifications are dropped (with a warning) when it fills up.
+    /// let (tx, mut rx) = mpsc::channel::<LspNotification>(64);
+    /// let config = LspServerConfig::new().command("vue-language-server");
+    ///
+    /// let mut server = LspServer::new("vue", config).with_notification_channel(tx);
+    /// server.start().await?;
+    ///
+    /// while let Some(notification) = rx.recv().await {
+    ///     if notification.method == "tsserver/request" {
+    ///         // Wire format (verified against @vue/language-server 3.4.x): the request
+    ///         // params are `[id, command, args]`; replying with `[id, null]` keeps the
+    ///         // server on its tsconfig-less language service instead of deadlocking.
+    ///         let id = notification
+    ///             .params
+    ///             .as_ref()
+    ///             .and_then(|params| params.get(0))
+    ///             .cloned();
+    ///         if let Some(id) = id {
+    ///             server
+    ///                 .notify(
+    ///                     "tsserver/response".to_string(),
+    ///                     Some(serde_json::json!([id, null])),
+    ///                 )
+    ///                 .await?;
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_notification_channel(mut self, sender: mpsc::Sender<LspNotification>) -> Self {
+        self.notification_channel = Some(sender);
+        self
+    }
+
     /// Get the server ID.
     pub fn id(&self) -> &str {
         &self.id
@@ -232,7 +299,7 @@ impl LspServer {
             self.pending_requests.clone(),
             self.id.clone(),
             self.workspace_configuration.clone(),
-            self.config.notification_channel.clone(),
+            self.notification_channel.clone(),
         )?;
 
         *self.process.write().await = Some(lsp_process);

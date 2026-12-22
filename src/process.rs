@@ -44,7 +44,9 @@ use tracing::{debug, error, info, warn};
 /// handling: servers may use notifications for round-trips that only the application can
 /// complete — Volar-based servers, for example, proxy tsserver commands as `tsserver/request`
 /// notifications and block all further work until a `tsserver/response` notification comes
-/// back.
+/// back. The channel is bounded: once its queue is full, further notifications are dropped
+/// (with a warning) instead of growing without limit, and the reader task is never blocked on
+/// it, which would stall every other message including the answers servers wait for.
 ///
 /// # Examples
 ///
@@ -235,20 +237,61 @@ impl LspProcess {
     /// unaffected), so applications can complete round-trips the bridge cannot answer itself —
     /// such as the `tsserver/request` notifications Volar-based servers send.
     ///
+    /// `notification_channel` must come from a bounded [`mpsc`] channel: once its queue is
+    /// full, further notifications are dropped (with a warning) instead of growing without
+    /// limit, and the reader task is never blocked on it. Pick a capacity that fits the
+    /// application's burst profile.
+    ///
     /// # Arguments
     ///
     /// * `process` - The spawned child process for the LSP server
     /// * `pending_requests` - A thread-safe map to track pending requests and their response channels
     /// * `server_id` - A unique identifier for the server, used in logs and error messages
-    /// * `workspace_configuration` - Values to answer `workspace/configuration` requests with,
-    ///   keyed by configuration section
-    /// * `notification_channel` - Channel to forward every incoming notification to, if any
+    /// * `workspace_configuration` - Values to answer `workspace/configuration` requests with
+    /// * `notification_channel` - Bounded channel to forward every incoming notification to, if any
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use lsp_bridge::config::WorkspaceConfiguration;
+    /// use lsp_bridge::process::LspProcess;
+    /// use lsp_bridge::LspNotification;
+    /// use dashmap::DashMap;
+    /// use std::sync::Arc;
+    /// use tokio::process::Command;
+    /// use tokio::sync::mpsc;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let child = Command::new("vue-language-server")
+    ///     .stdin(std::process::Stdio::piped())
+    ///     .stdout(std::process::Stdio::piped())
+    ///     .spawn()?;
+    ///
+    /// // Bounded queue: notifications are dropped (with a warning) when it fills up.
+    /// let (tx, mut rx) = mpsc::channel::<LspNotification>(64);
+    ///
+    /// let _process = LspProcess::with_notification_channel(
+    ///     child,
+    ///     Arc::new(DashMap::new()),
+    ///     "vue".to_string(),
+    ///     WorkspaceConfiguration::default(),
+    ///     Some(tx),
+    /// )?;
+    ///
+    /// while let Some(notification) = rx.recv().await {
+    ///     // Handle server-private notifications, e.g. the `tsserver/request`
+    ///     // notifications Volar-based servers send and wait a reply for.
+    ///     let _ = notification.method;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn with_notification_channel(
         mut process: Child,
         pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
         server_id: String,
         workspace_configuration: WorkspaceConfiguration,
-        notification_channel: Option<mpsc::UnboundedSender<LspNotification>>,
+        notification_channel: Option<mpsc::Sender<LspNotification>>,
     ) -> Result<Self> {
         let stdin = process
             .stdin
@@ -450,7 +493,7 @@ impl LspProcess {
         server_id: String,
         outgoing: mpsc::UnboundedSender<LspMessage>,
         workspace_configuration: WorkspaceConfiguration,
-        notification_channel: Option<mpsc::UnboundedSender<LspNotification>>,
+        notification_channel: Option<mpsc::Sender<LspNotification>>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -574,7 +617,7 @@ impl LspProcess {
         pending_requests: &DashMap<RequestId, oneshot::Sender<Result<Value>>>,
         outgoing: &mpsc::UnboundedSender<LspMessage>,
         workspace_configuration: &WorkspaceConfiguration,
-        notification_channel: Option<&mpsc::UnboundedSender<LspNotification>>,
+        notification_channel: Option<&mpsc::Sender<LspNotification>>,
     ) -> Result<()> {
         let message: LspMessage = serde_json::from_str(content)
             .map_err(|e| LspError::protocol(format!("Failed to parse LSP message: {e}")))?;
@@ -600,11 +643,29 @@ impl LspProcess {
             LspMessage::Notification(notification) => {
                 debug!("Received notification: {}", notification.method);
                 // Forward the notification before handling it here: an application that set up
-                // a channel (LspServerConfig::notification_channel) may need to act on
+                // a channel (LspServer::with_notification_channel) may need to act on
                 // notifications the bridge cannot answer itself, such as the `tsserver/request`
                 // notifications Volar-based servers send and wait for a reply to.
                 if let Some(channel) = notification_channel {
-                    let _ = channel.send(notification.clone());
+                    // Bounded queue: `try_send` never blocks the reader task on a slow
+                    // application — that would stall every other message, including the
+                    // answers servers wait for — so a full queue drops the notification
+                    // (loudly) instead of letting it grow without limit.
+                    match channel.try_send(notification.clone()) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            warn!(
+                                "Notification channel is full; dropped '{}'",
+                                notification.method
+                            );
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            debug!(
+                                "Notification channel receiver is gone; not forwarding '{}' anymore",
+                                notification.method
+                            );
+                        }
+                    }
                 }
                 // Handle server notifications (e.g., diagnostics, log messages)
                 match notification.method.as_str() {
@@ -721,16 +782,19 @@ impl LspProcess {
                             .items
                             .iter()
                             .map(|item| {
-                                item.section
-                                    .as_deref()
-                                    .and_then(|section| {
-                                        workspace_configuration.get(
-                                            section,
-                                            item.scope_uri.as_ref().map(|uri| uri.as_str()),
-                                        )
-                                    })
-                                    .cloned()
-                                    .unwrap_or(Value::Null)
+                                let scope_uri = item.scope_uri.as_ref().map(|uri| uri.as_str());
+                                match item.section.as_deref() {
+                                    Some(section) => workspace_configuration
+                                        .get(section, scope_uri)
+                                        .cloned()
+                                        .unwrap_or(Value::Null),
+                                    // An item that names no section asks for the whole
+                                    // configuration: answer with every configured section
+                                    // instead of skipping the lookup.
+                                    None => {
+                                        Value::Object(workspace_configuration.get_all(scope_uri))
+                                    }
+                                }
                             })
                             .collect();
 
@@ -811,19 +875,34 @@ impl LspProcess {
                 )
             }
             "window/showMessageRequest" => {
-                // There is no UI to ask the user, so no action is selected (null).
-                if let Some(params) = request.params.as_ref()
-                    && let Ok(msg_params) = serde_json::from_value::<
-                        lsp_types::ShowMessageRequestParams,
-                    >(params.clone())
-                {
-                    info!(
-                        "Message request from server: {} (options: {}); no action selected",
-                        msg_params.message,
-                        msg_params.actions.as_ref().map_or(0, |a| a.len())
-                    );
+                // There is no UI to ask the user, so a well-formed request is accepted with
+                // no action selected (null); absent or unparsable params must not look
+                // accepted, so they get an explicit InvalidParams error.
+                match request.params.as_ref().and_then(|params| {
+                    serde_json::from_value::<lsp_types::ShowMessageRequestParams>(params.clone())
+                        .ok()
+                }) {
+                    Some(msg_params) => {
+                        info!(
+                            "Message request from server: {} (options: {}); no action selected",
+                            msg_params.message,
+                            msg_params.actions.as_ref().map_or(0, |a| a.len())
+                        );
+                        LspResponse::success(request.id.clone(), Value::Null)
+                    }
+                    None => {
+                        warn!(
+                            "Unparsable window/showMessageRequest params; answering with an error"
+                        );
+                        LspResponse::error(
+                            request.id.clone(),
+                            LspResponseError::new(
+                                error_codes::INVALID_PARAMS,
+                                "Failed to parse ShowMessageRequestParams",
+                            ),
+                        )
+                    }
                 }
-                LspResponse::success(request.id.clone(), Value::Null)
             }
             "window/workDoneProgress/create"
             | "workspace/semanticTokens/refresh"
@@ -887,13 +966,32 @@ impl Drop for LspProcess {
             // Already reaped (for example by `kill` or `wait`): dropping the
             // handle is clean, no reaper is needed.
             if child.try_wait().ok().flatten().is_none() {
-                let _ = std::thread::Builder::new()
+                // The child travels to the reaper over a channel because a
+                // failed `spawn` consumes its closure: keeping the handle out
+                // of it leaves it available for the synchronous fallback
+                // below.
+                let (child_tx, child_rx) = std::sync::mpsc::channel::<Child>();
+                let spawned = std::thread::Builder::new()
                     .name("lsp-process-reaper".to_string())
                     .spawn(move || {
-                        reap_killed_child(child, kill_confirmed, UNCONFIRMED_KILL_GRACE)
+                        if let Ok(child) = child_rx.recv() {
+                            reap_killed_child(child, kill_confirmed, UNCONFIRMED_KILL_GRACE);
+                        }
                     });
-                // If the thread could not be spawned, the closure (and with it
-                // the child) is dropped, falling back to tokio's orphan queue.
+
+                match spawned {
+                    Ok(_) => {
+                        let _ = child_tx.send(child);
+                    }
+                    Err(_) => {
+                        // The OS refused the reaper thread (resource
+                        // exhaustion). Reap synchronously instead — bounded,
+                        // so `Drop` cannot hang — rather than leave the killed
+                        // child a zombie when no runtime is left to drain
+                        // tokio's orphan queue.
+                        reap_killed_child_bounded(child);
+                    }
+                }
             }
         }
     }
@@ -931,6 +1029,34 @@ fn reap_killed_child(mut child: Child, kill_confirmed: bool, grace: std::time::D
                         "LSP server process did not exit within {grace:?} and its kill could \
                          not be confirmed; giving up on reaping it"
                     );
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// How long the fallback reaper in `Drop` waits before giving up (see
+/// [`reap_killed_child_bounded`]).
+const REAP_FALLBACK_TIMEOUT_SECS: u64 = 5;
+
+/// Bounded variant of [`reap_killed_child`] for `Drop`'s fallback path when the
+/// reaper thread could not be spawned.
+///
+/// The kill has already been attempted, so the exit is usually imminent, but a
+/// process stuck in an uninterruptible state must not hold `Drop` open forever:
+/// after the deadline the handle is dropped, falling back to tokio's orphan
+/// queue (and cleanup when this process exits).
+fn reap_killed_child_bounded(mut child: Child) {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(REAP_FALLBACK_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            // Reaped, or nobody can reap it anymore: stop polling.
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1010,7 +1136,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_configuration_request_is_answered_with_one_null_per_item() {
+    async fn workspace_configuration_request_answers_one_value_per_item() {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 42,
@@ -1023,9 +1149,59 @@ mod tests {
 
         assert_eq!(response.id, RequestId::Number(42));
         assert!(response.error.is_none());
+        // One answer per item: the unconfigured section gets `null`, and the item
+        // that names no section gets the (empty) whole configuration object.
         assert_eq!(
             response.result,
-            Some(Value::Array(vec![Value::Null, Value::Null]))
+            Some(Value::Array(vec![Value::Null, serde_json::json!({}),]))
+        );
+    }
+
+    #[tokio::test]
+    async fn unsectioned_configuration_item_gets_the_whole_configuration() {
+        // An item without a `section` asks for the whole configuration: answer with
+        // every configured section instead of skipping the lookup and answering null.
+        let mut workspace_configuration = WorkspaceConfiguration::default();
+        workspace_configuration.insert("taplo", serde_json::json!({ "scope": "default" }));
+        workspace_configuration.insert_scoped(
+            "taplo",
+            "file:///workspace/important",
+            serde_json::json!({ "scope": "important" }),
+        );
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "workspace/configuration",
+            "params": { "items": [{}] },
+        })
+        .to_string();
+
+        let response = response_to_request(&body, workspace_configuration.clone()).await;
+
+        assert_eq!(
+            response.result,
+            Some(Value::Array(vec![serde_json::json!({
+                "taplo": { "scope": "default" }
+            })]))
+        );
+
+        // An item carrying a scopeUri resolves every section against that scope.
+        let scoped_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "workspace/configuration",
+            "params": { "items": [{ "scopeUri": "file:///workspace/important" }] },
+        })
+        .to_string();
+
+        let response = response_to_request(&scoped_body, workspace_configuration).await;
+
+        assert_eq!(
+            response.result,
+            Some(Value::Array(vec![serde_json::json!({
+                "taplo": { "scope": "important" }
+            })]))
         );
     }
 
@@ -1207,6 +1383,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn show_message_request_with_unparsable_params_is_rejected() {
+        // Absent params must not look accepted: a success response tells the server
+        // the request was handled (the user dismissed it), which is a lie.
+        let absent = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "window/showMessageRequest",
+        })
+        .to_string();
+
+        let response = response_to_request(&absent, WorkspaceConfiguration::default()).await;
+
+        assert_eq!(response.id, RequestId::Number(6));
+        assert!(response.result.is_none());
+        let error = response.error.expect("error response for absent params");
+        assert_eq!(error.code, error_codes::INVALID_PARAMS);
+
+        // Params that cannot be parsed as ShowMessageRequestParams (no message).
+        let malformed = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "window/showMessageRequest",
+            "params": { "type": 4 },
+        })
+        .to_string();
+
+        let response = response_to_request(&malformed, WorkspaceConfiguration::default()).await;
+
+        assert_eq!(response.id, RequestId::Number(7));
+        assert!(response.result.is_none());
+        let error = response
+            .error
+            .expect("error response for unparsable params");
+        assert_eq!(error.code, error_codes::INVALID_PARAMS);
+    }
+
     /// The zombie scenario: the process is dropped when no tokio runtime is left
     /// to drive anything, so tokio's orphan queue would never be drained and
     /// nothing else would reap the killed child.
@@ -1260,7 +1473,7 @@ mod tests {
     async fn forwarded_notification(body: &str) -> Option<LspNotification> {
         let pending = DashMap::new();
         let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
-        let (channel_tx, mut channel_rx) = mpsc::unbounded_channel();
+        let (channel_tx, mut channel_rx) = mpsc::channel::<LspNotification>(4);
 
         LspProcess::handle_incoming_message(
             body,
@@ -1319,6 +1532,42 @@ mod tests {
             .expect("handled notifications are forwarded as well");
 
         assert_eq!(notification.method, "textDocument/publishDiagnostics");
+    }
+
+    #[tokio::test]
+    async fn a_full_notification_channel_drops_instead_of_growing() {
+        // The queue is bounded: an application that drains more slowly than the
+        // server emits must not be able to grow it without limit, and the reader
+        // task must not block on it either (that would stall every other message).
+        let pending = DashMap::new();
+        let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
+        let (channel_tx, mut channel_rx) = mpsc::channel::<LspNotification>(1);
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "tsserver/request",
+            "params": [1, "_vue:projectInfo", {}],
+        })
+        .to_string();
+
+        for _ in 0..3 {
+            LspProcess::handle_incoming_message(
+                &body,
+                &pending,
+                &outgoing_tx,
+                &WorkspaceConfiguration::default(),
+                Some(&channel_tx),
+            )
+            .await
+            .unwrap();
+        }
+
+        // Capacity 1: the first notification is queued, the rest are dropped.
+        assert!(channel_rx.recv().await.is_some());
+        assert!(matches!(
+            channel_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

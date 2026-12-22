@@ -116,7 +116,7 @@ async fn request_document_symbols(server: &LspServer) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn blocking_server_gets_one_null_per_configuration_item_by_default() {
+async fn blocking_server_gets_one_answer_per_configuration_item_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("marker.txt");
 
@@ -130,8 +130,9 @@ async fn blocking_server_gets_one_null_per_configuration_item_by_default() {
     let lines: Vec<&str> = recorded.lines().collect();
     assert_eq!(
         lines.first().copied(),
-        Some("[null,null]"),
-        "the server received one null per requested item"
+        Some("[null,{}]"),
+        "the server received one answer per requested item: null for the unconfigured \
+         section, the empty whole configuration for the item that names no section"
     );
     assert_eq!(lines.get(1).copied(), Some("symbols"));
 
@@ -157,8 +158,12 @@ async fn configured_workspace_configuration_values_are_returned() {
         .expect("the recorded answer is valid JSON");
     assert_eq!(
         answer,
-        json!([{ "format": { "entry": "auto" } }, null]),
-        "configured sections are answered with their value, the rest with null"
+        json!([
+            { "format": { "entry": "auto" } },
+            { "taplo": { "format": { "entry": "auto" } } }
+        ]),
+        "the configured section is answered with its value, and the item that names no \
+         section with the whole configuration"
     );
 
     server.stop().await.unwrap();

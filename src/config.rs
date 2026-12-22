@@ -1,20 +1,19 @@
 //! Configuration types and builders for LSP Bridge.
 
 use crate::error::{LspError, Result};
-use crate::protocol::LspNotification;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 /// Configuration for an LSP server instance.
 ///
-/// Values to answer a server's `workspace/configuration` requests with are not part of
-/// this configuration; provide them through [`crate::LspServer::with_workspace_configuration`]
-/// (or [`WorkspaceConfiguration`] passed to
-/// [`crate::process::LspProcess::with_workspace_configuration`]) so that this struct keeps
-/// its shape for callers that build it with a struct literal or deserialize saved configs.
+/// Values to answer a server's `workspace/configuration` requests with, and the channel
+/// server notifications are forwarded to, are not part of this configuration; provide them
+/// through [`crate::LspServer::with_workspace_configuration`] and
+/// [`crate::LspServer::with_notification_channel`] (or the corresponding
+/// [`crate::process::LspProcess`] builders) so that this struct keeps its shape for callers
+/// that build it with a struct literal or deserialize saved configs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LspServerConfig {
     /// Command to execute the LSP server
@@ -34,17 +33,6 @@ pub struct LspServerConfig {
 
     /// Workspace folders
     pub workspace_folders: Vec<PathBuf>,
-
-    /// Channel that every notification from the server is forwarded to, if set.
-    ///
-    /// The bridge handles the notifications it knows about itself (diagnostics and window
-    /// messages are logged) but cannot act on server-private protocols: applications that
-    /// need to see or answer such notifications — e.g. Volar-based servers, which proxy
-    /// tsserver commands as `tsserver/request` notifications and block all further work
-    /// until a `tsserver/response` notification comes back — set this up and handle them
-    /// with [`crate::server::LspServer::notify`].
-    #[serde(skip)]
-    pub notification_channel: Option<mpsc::UnboundedSender<LspNotification>>,
 
     /// Initialization options to send to the server
     pub initialization_options: Option<serde_json::Value>,
@@ -80,7 +68,6 @@ impl Default for LspServerConfig {
             environment: HashMap::new(),
             root_path: None,
             workspace_folders: Vec::new(),
-            notification_channel: None,
             initialization_options: None,
             client_capabilities: LspClientCapabilities::default(),
             startup_timeout: Duration::from_secs(30),
@@ -173,60 +160,6 @@ impl LspServerConfig {
         self
     }
 
-    /// Forward every notification the server sends to `sender`.
-    ///
-    /// The bridge logs the notifications it knows (diagnostics, window messages) but does not
-    /// act on them, and it cannot interpret server-private protocols. Applications that need
-    /// to see or answer such notifications receive them here instead and can reply over the
-    /// server itself (e.g. with [`crate::server::LspServer::notify`]).
-    ///
-    /// This is how servers that block on a notification round-trip are unblocked: Volar-based
-    /// servers such as `@vue/language-server` 3.x proxy tsserver commands as `tsserver/request`
-    /// notifications and wait for a `tsserver/response` notification back.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use lsp_bridge::{LspNotification, LspServer, LspServerConfig};
-    /// use tokio::sync::mpsc;
-    ///
-    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-    /// let (tx, mut rx) = mpsc::unbounded_channel::<LspNotification>();
-    /// let config = LspServerConfig::new()
-    ///     .command("vue-language-server")
-    ///     .notification_channel(tx);
-    ///
-    /// let mut server = LspServer::new("vue", config);
-    /// server.start().await?;
-    ///
-    /// while let Some(notification) = rx.recv().await {
-    ///     if notification.method == "tsserver/request" {
-    ///         // Wire format (verified against @vue/language-server 3.4.x): the request
-    ///         // params are `[id, command, args]`; replying with `[id, null]` keeps the
-    ///         // server on its tsconfig-less language service instead of deadlocking.
-    ///         let id = notification
-    ///             .params
-    ///             .as_ref()
-    ///             .and_then(|params| params.get(0))
-    ///             .cloned();
-    ///         if let Some(id) = id {
-    ///             server
-    ///                 .notify(
-    ///                     "tsserver/response".to_string(),
-    ///                     Some(serde_json::json!([id, null])),
-    ///                 )
-    ///                 .await?;
-    ///         }
-    ///     }
-    /// }
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn notification_channel(mut self, sender: mpsc::UnboundedSender<LspNotification>) -> Self {
-        self.notification_channel = Some(sender);
-        self
-    }
-
     /// Set initialization options
     pub fn initialization_options(mut self, options: serde_json::Value) -> Self {
         self.initialization_options = Some(options);
@@ -316,7 +249,7 @@ impl LspServerConfig {
 ///
 /// ```
 /// use lsp_bridge::config::WorkspaceConfiguration;
-/// use serde_json::json;
+/// use serde_json::{json, Value};
 ///
 /// let mut configuration = WorkspaceConfiguration::default();
 /// configuration.insert("taplo", json!({ "format": { "entry": "auto" } }));
@@ -338,6 +271,11 @@ impl LspServerConfig {
 /// );
 /// // ...and sections that were never configured have no value.
 /// assert_eq!(configuration.get("other", None), None);
+/// // A request that names no section gets the whole configuration instead.
+/// assert_eq!(
+///     Value::Object(configuration.get_all(None)),
+///     json!({ "taplo": { "format": { "entry": "auto" } } })
+/// );
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceConfiguration {
@@ -383,6 +321,23 @@ impl WorkspaceConfiguration {
         }
 
         by_scope.get(&None)
+    }
+
+    /// Get every configured section and the value that applies to `scope_uri`: each
+    /// section is resolved by [`WorkspaceConfiguration::get`] (its scoped value wins
+    /// for its scope, otherwise its unscoped value). Sections without any applicable
+    /// value are absent from the result.
+    ///
+    /// This answers `workspace/configuration` items that do not name a `section`: such
+    /// an item asks for the whole configuration instead of one section's value.
+    pub fn get_all(&self, scope_uri: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+        self.values
+            .keys()
+            .filter_map(|section| {
+                self.get(section, scope_uri)
+                    .map(|value| (section.clone(), value.clone()))
+            })
+            .collect()
     }
 }
 

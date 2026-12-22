@@ -2,7 +2,7 @@
 //! (e.g. `@vue/language-server` 3.x) proxy tsserver commands as `tsserver/request`
 //! notifications and block all further work until a `tsserver/response` notification comes
 //! back. The bridge forwards every notification to the channel set up via
-//! `LspServerConfig::notification_channel`, so the application can complete such round-trips
+//! `LspServer::with_notification_channel`, so the application can complete such round-trips
 //! without the bridge knowing their private protocol.
 
 use std::path::Path;
@@ -96,11 +96,7 @@ process.stdin.on('data', (chunk) => {
 });
 "#;
 
-fn config(
-    dir: &Path,
-    marker: &Path,
-    notifications: mpsc::UnboundedSender<LspNotification>,
-) -> LspServerConfig {
+fn config(dir: &Path, marker: &Path) -> LspServerConfig {
     let script = dir.join("fake-server.js");
     std::fs::write(&script, FAKE_SERVER).unwrap();
     LspServerConfig::new()
@@ -113,16 +109,18 @@ fn config(
         .request_timeout(Duration::from_secs(60))
         .root_path(dir)
         .workspace_folder(dir)
-        .notification_channel(notifications)
 }
 
 #[tokio::test]
 async fn volar_style_tsserver_round_trip_completes_through_the_channel() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("marker.txt");
-    let (notifications_tx, mut notifications_rx) = mpsc::unbounded_channel();
+    // Bounded queue, as the public API requires: the application drains it promptly
+    // here, so nothing is dropped.
+    let (notifications_tx, mut notifications_rx) = mpsc::channel::<LspNotification>(64);
 
-    let mut server = LspServer::new("volar-like", config(dir.path(), &marker, notifications_tx));
+    let mut server = LspServer::new("volar-like", config(dir.path(), &marker))
+        .with_notification_channel(notifications_tx);
     server.start().await.unwrap();
 
     // The application receives the server's `tsserver/request` notification through the
@@ -183,9 +181,10 @@ async fn volar_style_tsserver_round_trip_completes_through_the_channel() {
 async fn every_notification_reaches_the_channel_including_handled_ones() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("marker.txt");
-    let (notifications_tx, mut notifications_rx) = mpsc::unbounded_channel();
+    let (notifications_tx, mut notifications_rx) = mpsc::channel::<LspNotification>(64);
 
-    let mut server = LspServer::new("notifying", config(dir.path(), &marker, notifications_tx));
+    let mut server = LspServer::new("notifying", config(dir.path(), &marker))
+        .with_notification_channel(notifications_tx);
     server.start().await.unwrap();
 
     let mut methods = Vec::new();
