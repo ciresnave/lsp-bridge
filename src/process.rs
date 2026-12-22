@@ -3,7 +3,7 @@
 use crate::config::WorkspaceConfiguration;
 use crate::error::{LspError, Result};
 use crate::protocol::{
-    LspMessage, LspRequest, LspResponse, LspResponseError, RequestId, error_codes,
+    LspMessage, LspNotification, LspRequest, LspResponse, LspResponseError, RequestId, error_codes,
 };
 use dashmap::DashMap;
 use serde_json::Value;
@@ -36,6 +36,15 @@ use tracing::{debug, error, info, warn};
 /// are rejected because the bridge does not act on dynamically registered capabilities. Use
 /// [`LspProcess::with_workspace_configuration`] to provide real values for
 /// `workspace/configuration` requests.
+///
+/// # Forwarding server notifications
+///
+/// Every notification the server sends is also forwarded to the application's channel when one
+/// is configured through [`LspProcess::with_notification_channel`], on top of the bridge's own
+/// handling: servers may use notifications for round-trips that only the application can
+/// complete — Volar-based servers, for example, proxy tsserver commands as `tsserver/request`
+/// notifications and block all further work until a `tsserver/response` notification comes
+/// back.
 ///
 /// # Examples
 ///
@@ -204,10 +213,42 @@ impl LspProcess {
     /// # }
     /// ```
     pub fn with_workspace_configuration(
+        process: Child,
+        pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
+        server_id: String,
+        workspace_configuration: WorkspaceConfiguration,
+    ) -> Result<Self> {
+        Self::with_notification_channel(
+            process,
+            pending_requests,
+            server_id,
+            workspace_configuration,
+            None,
+        )
+    }
+
+    /// Creates a new LSP process from a spawned child process, forwarding every notification
+    /// the server sends to `notification_channel`.
+    ///
+    /// Behaves like [`LspProcess::with_workspace_configuration`], except that each incoming
+    /// notification is also sent to `notification_channel` (the bridge's own handling of it is
+    /// unaffected), so applications can complete round-trips the bridge cannot answer itself —
+    /// such as the `tsserver/request` notifications Volar-based servers send.
+    ///
+    /// # Arguments
+    ///
+    /// * `process` - The spawned child process for the LSP server
+    /// * `pending_requests` - A thread-safe map to track pending requests and their response channels
+    /// * `server_id` - A unique identifier for the server, used in logs and error messages
+    /// * `workspace_configuration` - Values to answer `workspace/configuration` requests with,
+    ///   keyed by configuration section
+    /// * `notification_channel` - Channel to forward every incoming notification to, if any
+    pub fn with_notification_channel(
         mut process: Child,
         pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
         server_id: String,
         workspace_configuration: WorkspaceConfiguration,
+        notification_channel: Option<mpsc::UnboundedSender<LspNotification>>,
     ) -> Result<Self> {
         let stdin = process
             .stdin
@@ -229,6 +270,7 @@ impl LspProcess {
             server_id,
             message_tx.clone(),
             workspace_configuration,
+            notification_channel,
         );
 
         let handles = vec![writer_handle, reader_handle];
@@ -408,6 +450,7 @@ impl LspProcess {
         server_id: String,
         outgoing: mpsc::UnboundedSender<LspMessage>,
         workspace_configuration: WorkspaceConfiguration,
+        notification_channel: Option<mpsc::UnboundedSender<LspNotification>>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -420,6 +463,7 @@ impl LspProcess {
                             &pending_requests,
                             &outgoing,
                             &workspace_configuration,
+                            notification_channel.as_ref(),
                         )
                         .await
                         {
@@ -530,6 +574,7 @@ impl LspProcess {
         pending_requests: &DashMap<RequestId, oneshot::Sender<Result<Value>>>,
         outgoing: &mpsc::UnboundedSender<LspMessage>,
         workspace_configuration: &WorkspaceConfiguration,
+        notification_channel: Option<&mpsc::UnboundedSender<LspNotification>>,
     ) -> Result<()> {
         let message: LspMessage = serde_json::from_str(content)
             .map_err(|e| LspError::protocol(format!("Failed to parse LSP message: {e}")))?;
@@ -554,6 +599,13 @@ impl LspProcess {
             }
             LspMessage::Notification(notification) => {
                 debug!("Received notification: {}", notification.method);
+                // Forward the notification before handling it here: an application that set up
+                // a channel (LspServerConfig::notification_channel) may need to act on
+                // notifications the bridge cannot answer itself, such as the `tsserver/request`
+                // notifications Volar-based servers send and wait for a reply to.
+                if let Some(channel) = notification_channel {
+                    let _ = channel.send(notification.clone());
+                }
                 // Handle server notifications (e.g., diagnostics, log messages)
                 match notification.method.as_str() {
                     "textDocument/publishDiagnostics" => {
@@ -903,6 +955,7 @@ mod tests {
             &pending,
             &outgoing_tx,
             &WorkspaceConfiguration::default(),
+            None,
         )
         .await
         .unwrap();
@@ -940,9 +993,15 @@ mod tests {
         let pending = DashMap::new();
         let (outgoing_tx, mut outgoing_rx) = mpsc::unbounded_channel();
 
-        LspProcess::handle_incoming_message(body, &pending, &outgoing_tx, &workspace_configuration)
-            .await
-            .unwrap();
+        LspProcess::handle_incoming_message(
+            body,
+            &pending,
+            &outgoing_tx,
+            &workspace_configuration,
+            None,
+        )
+        .await
+        .unwrap();
 
         match outgoing_rx.recv().await {
             Some(LspMessage::Response(response)) => response,
@@ -1193,6 +1252,73 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+    }
+
+    /// Feed a raw notification into the handler and return what the application's channel
+    /// received, if anything. The send happens synchronously inside the handler, so a
+    /// non-blocking receive is enough.
+    async fn forwarded_notification(body: &str) -> Option<LspNotification> {
+        let pending = DashMap::new();
+        let (outgoing_tx, _outgoing_rx) = mpsc::unbounded_channel();
+        let (channel_tx, mut channel_rx) = mpsc::unbounded_channel();
+
+        LspProcess::handle_incoming_message(
+            body,
+            &pending,
+            &outgoing_tx,
+            &WorkspaceConfiguration::default(),
+            Some(&channel_tx),
+        )
+        .await
+        .unwrap();
+
+        channel_rx.try_recv().ok()
+    }
+
+    #[tokio::test]
+    async fn tsserver_request_notification_is_forwarded_to_the_channel() {
+        // Volar-based servers (@vue/language-server 3.x) proxy tsserver through the client:
+        // they send `tsserver/request` notifications and block all further work until a
+        // `tsserver/response` notification comes back. The bridge must not swallow them.
+        // Wire format verified against the published package: flat `[id, command, args]`.
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "tsserver/request",
+            "params": [1, "_vue:projectInfo", { "file": "/workspace/App.vue", "needFileNameList": false }],
+        })
+        .to_string();
+
+        let notification = forwarded_notification(&body)
+            .await
+            .expect("the notification was forwarded to the channel");
+
+        assert_eq!(notification.method, "tsserver/request");
+        assert_eq!(
+            notification.params,
+            Some(serde_json::json!([
+                1,
+                "_vue:projectInfo",
+                { "file": "/workspace/App.vue", "needFileNameList": false }
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn handled_notifications_are_forwarded_too() {
+        // The bridge logs diagnostics itself, but applications may want them as well: every
+        // notification reaches the channel, not just the unhandled ones.
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": { "uri": "file:///workspace/App.vue", "diagnostics": [] },
+        })
+        .to_string();
+
+        let notification = forwarded_notification(&body)
+            .await
+            .expect("handled notifications are forwarded as well");
+
+        assert_eq!(notification.method, "textDocument/publishDiagnostics");
     }
 
     #[tokio::test]

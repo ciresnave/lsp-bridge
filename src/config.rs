@@ -1,10 +1,12 @@
 //! Configuration types and builders for LSP Bridge.
 
 use crate::error::{LspError, Result};
+use crate::protocol::LspNotification;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 /// Configuration for an LSP server instance.
 ///
@@ -32,6 +34,17 @@ pub struct LspServerConfig {
 
     /// Workspace folders
     pub workspace_folders: Vec<PathBuf>,
+
+    /// Channel that every notification from the server is forwarded to, if set.
+    ///
+    /// The bridge handles the notifications it knows about itself (diagnostics and window
+    /// messages are logged) but cannot act on server-private protocols: applications that
+    /// need to see or answer such notifications — e.g. Volar-based servers, which proxy
+    /// tsserver commands as `tsserver/request` notifications and block all further work
+    /// until a `tsserver/response` notification comes back — set this up and handle them
+    /// with [`crate::server::LspServer::notify`].
+    #[serde(skip)]
+    pub notification_channel: Option<mpsc::UnboundedSender<LspNotification>>,
 
     /// Initialization options to send to the server
     pub initialization_options: Option<serde_json::Value>,
@@ -67,6 +80,7 @@ impl Default for LspServerConfig {
             environment: HashMap::new(),
             root_path: None,
             workspace_folders: Vec::new(),
+            notification_channel: None,
             initialization_options: None,
             client_capabilities: LspClientCapabilities::default(),
             startup_timeout: Duration::from_secs(30),
@@ -156,6 +170,60 @@ impl LspServerConfig {
     /// Add a single workspace folder
     pub fn workspace_folder<P: AsRef<Path>>(mut self, folder: P) -> Self {
         self.workspace_folders.push(folder.as_ref().to_path_buf());
+        self
+    }
+
+    /// Forward every notification the server sends to `sender`.
+    ///
+    /// The bridge logs the notifications it knows (diagnostics, window messages) but does not
+    /// act on them, and it cannot interpret server-private protocols. Applications that need
+    /// to see or answer such notifications receive them here instead and can reply over the
+    /// server itself (e.g. with [`crate::server::LspServer::notify`]).
+    ///
+    /// This is how servers that block on a notification round-trip are unblocked: Volar-based
+    /// servers such as `@vue/language-server` 3.x proxy tsserver commands as `tsserver/request`
+    /// notifications and wait for a `tsserver/response` notification back.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use lsp_bridge::{LspNotification, LspServer, LspServerConfig};
+    /// use tokio::sync::mpsc;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let (tx, mut rx) = mpsc::unbounded_channel::<LspNotification>();
+    /// let config = LspServerConfig::new()
+    ///     .command("vue-language-server")
+    ///     .notification_channel(tx);
+    ///
+    /// let mut server = LspServer::new("vue", config);
+    /// server.start().await?;
+    ///
+    /// while let Some(notification) = rx.recv().await {
+    ///     if notification.method == "tsserver/request" {
+    ///         // Wire format (verified against @vue/language-server 3.4.x): the request
+    ///         // params are `[id, command, args]`; replying with `[id, null]` keeps the
+    ///         // server on its tsconfig-less language service instead of deadlocking.
+    ///         let id = notification
+    ///             .params
+    ///             .as_ref()
+    ///             .and_then(|params| params.get(0))
+    ///             .cloned();
+    ///         if let Some(id) = id {
+    ///             server
+    ///                 .notify(
+    ///                     "tsserver/response".to_string(),
+    ///                     Some(serde_json::json!([id, null])),
+    ///                 )
+    ///                 .await?;
+    ///         }
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn notification_channel(mut self, sender: mpsc::UnboundedSender<LspNotification>) -> Self {
+        self.notification_channel = Some(sender);
         self
     }
 
