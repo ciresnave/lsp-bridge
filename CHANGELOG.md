@@ -5,7 +5,7 @@ All notable changes to the LSP Bridge project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.8] - 2026-12-23 (allocated by pm-assist; additive behaviour change, not breaking)
 
 - Every request a server sends to the client is answered, so a server that waits for the answer before doing more work (taplo waits for `workspace/configuration`) keeps going. `workspace/configuration` is answered with one value per requested item, in order: the value set with `LspServerConfig::workspace_configuration(section, value)` (or `setting`) for the item's `section`, else `null`. `client/registerCapability`, `client/unregisterCapability`, `window/showMessageRequest` and `window/workDoneProgress/create` are answered with a `null` result. Any other method is answered with error `-32601` (method not found).
 - `LspServerConfig::workspace_configuration(section, value)` sets the value a server receives for a configuration section.
