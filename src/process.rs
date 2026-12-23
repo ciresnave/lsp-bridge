@@ -1,9 +1,10 @@
 //! LSP server process management and communication.
 
 use crate::error::{LspError, Result};
-use crate::protocol::{LspMessage, RequestId};
+use crate::protocol::{LspMessage, LspRequest, LspResponse, LspResponseError, RequestId};
 use dashmap::DashMap;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -116,9 +117,27 @@ impl LspProcess {
     /// }
     /// ```
     pub fn new(
+        process: Child,
+        pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
+        server_id: String,
+    ) -> Result<Self> {
+        Self::with_configuration(
+            process,
+            pending_requests,
+            server_id,
+            Arc::new(HashMap::new()),
+        )
+    }
+
+    /// Creates a new LSP process that answers the server's `workspace/configuration` requests from `configuration`.
+    ///
+    /// Each requested item is answered with the value stored under its `section` name, or `null` when there is none.
+    /// Every request the server sends is answered; see [`reply_to_server_request`].
+    pub fn with_configuration(
         mut process: Child,
         pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
         server_id: String,
+        configuration: Arc<HashMap<String, Value>>,
     ) -> Result<Self> {
         let stdin = process
             .stdin
@@ -134,7 +153,15 @@ impl LspProcess {
 
         // Start communication tasks
         let writer_handle = Self::start_writer_task(stdin, message_rx, server_id.clone());
-        let reader_handle = Self::start_reader_task(stdout, pending_requests, server_id);
+        let reader_handle = Self::start_reader_task(
+            stdout,
+            pending_requests,
+            ServerRequests {
+                replies: message_tx.clone(),
+                configuration,
+            },
+            server_id,
+        );
 
         let handles = vec![writer_handle, reader_handle];
 
@@ -297,6 +324,7 @@ impl LspProcess {
     fn start_reader_task(
         stdout: ChildStdout,
         pending_requests: Arc<DashMap<RequestId, oneshot::Sender<Result<Value>>>>,
+        server_requests: ServerRequests,
         server_id: String,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -305,8 +333,12 @@ impl LspProcess {
             loop {
                 match Self::read_message_internal(&mut reader).await {
                     Ok(content) => {
-                        if let Err(e) =
-                            Self::handle_incoming_message(&content, &pending_requests).await
+                        if let Err(e) = Self::handle_incoming_message(
+                            &content,
+                            &pending_requests,
+                            &server_requests,
+                        )
+                        .await
                         {
                             error!(
                                 "Failed to handle incoming message for server {}: {}",
@@ -413,6 +445,7 @@ impl LspProcess {
     async fn handle_incoming_message(
         content: &str,
         pending_requests: &DashMap<RequestId, oneshot::Sender<Result<Value>>>,
+        server_requests: &ServerRequests,
     ) -> Result<()> {
         let message: LspMessage = serde_json::from_str(content)
             .map_err(|e| LspError::protocol(format!("Failed to parse LSP message: {e}")))?;
@@ -511,97 +544,80 @@ impl LspProcess {
             }
             LspMessage::Request(request) => {
                 debug!("Received request from server: {}", request.method);
-                // Handle server requests (rare, but possible)
-                match request.method.as_str() {
-                    "workspace/configuration" => {
-                        debug!("Server requested workspace configuration");
-                        // Extract configuration request items
-                        if let Some(params) = request.params
-                            && let Ok(config_params) =
-                                serde_json::from_value::<lsp_types::ConfigurationParams>(params)
-                        {
-                            debug!(
-                                "Server requested {} configuration items",
-                                config_params.items.len()
-                            );
-
-                            // Create a response with empty configuration for each item
-                            // In a real implementation, this would pull from client's config
-                            let _config_items: Vec<serde_json::Value> = config_params
-                                .items
-                                .iter()
-                                .map(|_| serde_json::Value::Null)
-                                .collect();
-
-                            // Return empty configuration values as default response
-                            // The actual handling of this would happen in the LspClient which
-                            // would need to register handlers for specific request types
-                            debug!("Responding with default configuration values");
-                        }
-                    }
-                    "client/registerCapability" => {
-                        debug!("Server requested capability registration");
-                        // Handle dynamic capability registration
-                        if let Some(params) = request.params
-                            && let Ok(reg_params) =
-                                serde_json::from_value::<lsp_types::RegistrationParams>(params)
-                        {
-                            debug!(
-                                "Server requested {} capability registrations",
-                                reg_params.registrations.len()
-                            );
-
-                            // Log the requested registrations
-                            for registration in &reg_params.registrations {
-                                debug!(
-                                    "Registration request: id={}, method={}, options={:?}",
-                                    registration.id,
-                                    registration.method,
-                                    registration.register_options
-                                );
-                            }
-
-                            // In a full implementation, these would be stored and used
-                            // to route future notifications/requests
-                            debug!("Dynamic capability registration processed");
-                        }
-                    }
-                    "window/showMessageRequest" => {
-                        debug!("Server requested user input");
-                        // Process message request that needs user input
-                        if let Some(params) = request.params
-                            && let Ok(msg_params) = serde_json::from_value::<
-                                lsp_types::ShowMessageRequestParams,
-                            >(params.clone())
-                        {
-                            info!(
-                                "Message request from server: {} (options: {})",
-                                msg_params.message,
-                                msg_params.actions.as_ref().map_or(0, |a| a.len())
-                            );
-
-                            // In a real UI integration, we would show a dialog here
-                            // For now, we'll just auto-select the first option if available
-                            let _response = match msg_params.actions {
-                                Some(actions) if !actions.is_empty() => {
-                                    serde_json::to_value(&actions[0]).unwrap_or(Value::Null)
-                                }
-                                _ => Value::Null,
-                            };
-
-                            debug!("Auto-responding to message request with first option");
-                            // The actual sending of the response would happen in the client
-                            // that processes this request
-                        }
-                    }
-                    _ => {
-                        debug!("Unhandled server request: {}", request.method);
-                    }
+                let reply = reply_to_server_request(&request, &server_requests.configuration);
+                if server_requests
+                    .replies
+                    .send(LspMessage::Response(reply))
+                    .is_err()
+                {
+                    debug!(
+                        "Reply to server request {} not sent: writer closed",
+                        request.method
+                    );
                 }
             }
         }
 
         Ok(())
+    }
+}
+
+/// What the reader task needs to answer the server's own requests.
+struct ServerRequests {
+    /// The channel the writer task drains.
+    replies: mpsc::UnboundedSender<LspMessage>,
+    /// Values for `workspace/configuration`, by section name.
+    configuration: Arc<HashMap<String, Value>>,
+}
+
+/// The reply to a request the server sent to the client. Every server request gets one, because a server may wait
+/// for the answer before it does anything else.
+///
+/// - `workspace/configuration` is answered with one value per requested item, in order: the value stored in
+///   `configuration` under the item's `section`, or `null`. A missing or malformed `items` array is `-32602`.
+/// - `client/registerCapability`, `client/unregisterCapability`, `window/showMessageRequest` and
+///   `window/workDoneProgress/create` are answered with a `null` result.
+/// - Any other method is answered with `-32601` (method not found).
+pub fn reply_to_server_request(
+    request: &LspRequest,
+    configuration: &HashMap<String, Value>,
+) -> LspResponse {
+    let id = request.id.clone();
+    match request.method.as_str() {
+        "workspace/configuration" => {
+            let items = request
+                .params
+                .as_ref()
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array);
+            match items {
+                Some(items) => {
+                    let values = items
+                        .iter()
+                        .map(|item| {
+                            item.get("section")
+                                .and_then(Value::as_str)
+                                .and_then(|section| configuration.get(section))
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect();
+                    LspResponse::success(id, Value::Array(values))
+                }
+                None => LspResponse::error(
+                    id,
+                    LspResponseError::new(-32602, "workspace/configuration needs an items array"),
+                ),
+            }
+        }
+        "client/registerCapability"
+        | "client/unregisterCapability"
+        | "window/showMessageRequest"
+        | "window/workDoneProgress/create" => LspResponse::success(id, Value::Null),
+        other => LspResponse::error(
+            id,
+            LspResponseError::new(-32601, format!("method not found: {other}")),
+        ),
     }
 }
 
@@ -624,7 +640,12 @@ mod tests {
         pending.insert(RequestId::Number(1), tx);
         let body =
             format!(r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"boom"}}}}"#);
-        LspProcess::handle_incoming_message(&body, &pending)
+        let (replies, _rx) = mpsc::unbounded_channel();
+        let requests = ServerRequests {
+            replies,
+            configuration: Arc::new(HashMap::new()),
+        };
+        LspProcess::handle_incoming_message(&body, &pending, &requests)
             .await
             .unwrap();
         match rx.await.unwrap().unwrap_err() {
@@ -651,5 +672,100 @@ mod tests {
             "{err:?}"
         );
         assert!(!err.is_recoverable());
+    }
+
+    fn server_request(method: &str, params: Option<Value>) -> LspRequest {
+        LspRequest::with_id(RequestId::Number(7), method, params)
+    }
+
+    fn configuration_items(count: usize) -> Value {
+        let items: Vec<Value> = (0..count)
+            .map(|i| serde_json::json!({ "section": format!("section{i}") }))
+            .collect();
+        serde_json::json!({ "items": items })
+    }
+
+    #[test]
+    fn workspace_configuration_gets_one_null_per_item() {
+        for count in [0, 1, 3] {
+            let request =
+                server_request("workspace/configuration", Some(configuration_items(count)));
+            let reply = reply_to_server_request(&request, &HashMap::new());
+            assert_eq!(reply.id, RequestId::Number(7));
+            assert!(reply.error.is_none());
+            let values = reply.result.expect("a result");
+            let values = values.as_array().expect("an array");
+            assert_eq!(values.len(), count, "{count} items get {count} values");
+            assert!(values.iter().all(Value::is_null));
+        }
+    }
+
+    #[test]
+    fn workspace_configuration_uses_the_value_stored_for_the_section() {
+        let mut configuration = HashMap::new();
+        configuration.insert("section1".to_string(), serde_json::json!({ "on": true }));
+        let request = server_request("workspace/configuration", Some(configuration_items(3)));
+        let reply = reply_to_server_request(&request, &configuration);
+        assert_eq!(
+            reply.result,
+            Some(serde_json::json!([null, { "on": true }, null]))
+        );
+    }
+
+    #[test]
+    fn workspace_configuration_without_items_is_invalid_params() {
+        for params in [
+            None,
+            Some(serde_json::json!({})),
+            Some(serde_json::json!({ "items": 3 })),
+        ] {
+            let request = server_request("workspace/configuration", params);
+            let reply = reply_to_server_request(&request, &HashMap::new());
+            assert!(reply.result.is_none());
+            assert_eq!(reply.error.expect("an error").code, -32602);
+        }
+    }
+
+    #[test]
+    fn registrations_and_message_requests_get_a_null_result() {
+        for method in [
+            "client/registerCapability",
+            "client/unregisterCapability",
+            "window/showMessageRequest",
+            "window/workDoneProgress/create",
+        ] {
+            let reply = reply_to_server_request(&server_request(method, None), &HashMap::new());
+            assert!(reply.error.is_none(), "{method}");
+            assert_eq!(reply.result, Some(Value::Null), "{method}");
+        }
+    }
+
+    #[test]
+    fn any_other_server_request_is_method_not_found() {
+        let reply =
+            reply_to_server_request(&server_request("custom/unknown", None), &HashMap::new());
+        assert!(reply.result.is_none());
+        assert_eq!(reply.error.expect("an error").code, -32601);
+    }
+
+    #[tokio::test]
+    async fn a_server_request_is_answered_on_the_writer_channel() {
+        let pending = DashMap::new();
+        let (replies, mut rx) = mpsc::unbounded_channel();
+        let requests = ServerRequests {
+            replies,
+            configuration: Arc::new(HashMap::new()),
+        };
+        let body = r#"{"jsonrpc":"2.0","id":3,"method":"workspace/configuration","params":{"items":[{"section":"a"},{"section":"b"}]}}"#;
+        LspProcess::handle_incoming_message(body, &pending, &requests)
+            .await
+            .unwrap();
+        match rx.try_recv().expect("a reply was sent") {
+            LspMessage::Response(r) => {
+                assert_eq!(r.id, RequestId::Number(3));
+                assert_eq!(r.result, Some(serde_json::json!([null, null])));
+            }
+            other => panic!("expected a response, got {other:?}"),
+        }
     }
 }
