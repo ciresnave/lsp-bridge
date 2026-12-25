@@ -46,6 +46,27 @@ pub struct LspServer {
     last_restart: Arc<RwLock<Option<Instant>>>,
 }
 
+/// `value` without any `null` member or element, at any depth: a server may refuse a `null` where it
+/// expects an object, and an absent capability says the same thing.
+fn without_nulls(value: Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, without_nulls(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .filter(|v| !v.is_null())
+                .map(without_nulls)
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 impl LspServer {
     /// Create a new LSP server instance.
     pub fn new<I: Into<String>>(id: I, config: LspServerConfig) -> Self {
@@ -287,7 +308,7 @@ impl LspServer {
                 "name": "lsp-bridge",
                 "version": env!("CARGO_PKG_VERSION")
             },
-            "capabilities": self.config.client_capabilities,
+            "capabilities": without_nulls(serde_json::json!(self.config.client_capabilities)),
             "trace": self.config.trace,
             "workspaceFolders": self.config.workspace_folders.iter()
                 .map(|path| serde_json::json!({
