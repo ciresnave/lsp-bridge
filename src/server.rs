@@ -424,6 +424,26 @@ mod tests {
         assert_eq!(folder["name"], "lsp bridge root");
     }
 
+    /// Servers written in Go (TypeScript 7's `tsc --lsp`) refuse a `null` where an object is expected, so
+    /// the capabilities sent at initialize hold no `null` at any depth.
+    #[test]
+    fn initialize_params_capabilities_hold_no_null() {
+        fn has_null(v: &Value) -> bool {
+            match v {
+                Value::Null => true,
+                Value::Array(a) => a.iter().any(has_null),
+                Value::Object(o) => o.values().any(has_null),
+                _ => false,
+            }
+        }
+        let config = LspServerConfig::new().command("echo");
+        let params = LspServer::new("t", config).build_initialize_params();
+        assert!(
+            !has_null(&params["capabilities"]),
+            "a null in the client capabilities"
+        );
+    }
+
     #[test]
     fn test_parse_content_length() {
         use crate::process::LspProcess;
